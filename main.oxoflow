@@ -177,6 +177,13 @@ star_index_extra = ""
 star_align_extra = ""
 # biomaRt species dataset suffix (upstream get_bioc_species_name()).
 biomart_species = "hsapiens"
+# Optional offline gene-symbol map (TSV, header gene_id<TAB>symbol). Empty
+# = query Ensembl biomaRt (the upstream behaviour; needs network access).
+# Set to a local map path to run the three gene_2_symbol_* rules offline:
+# ids missing from the map are dropped and an empty symbol keeps the gene
+# id (same merge semantics as the biomaRt path). A tiny synthetic map for
+# the shipped fixtures lives at test/fixtures/reference/gene_symbol_map.tsv.
+gene_symbol_map = ""
 
 [defaults]
 threads = 1
@@ -690,29 +697,29 @@ conda = "envs/pandas.yaml"
 
 [[rules]]
 name = "gene_2_symbol_counts"
-description = "Annotate gene symbols via Ensembl biomaRt for the count matrix (upstream gene_2_symbol on results/counts/all.tsv)"
+description = "Annotate gene symbols via Ensembl biomaRt or the offline config.gene_symbol_map for the count matrix (upstream gene_2_symbol on results/counts/all.tsv)"
 input = ["results/counts/all.tsv"]
 output = ["results/counts/all.symbol.tsv"]
-script = "scripts/gene2symbol.R {input[0]} {output[0]} {config.biomart_species} logs/gene2symbol/all.log"
+script = "scripts/gene2symbol.R {input[0]} {output[0]} {config.biomart_species} logs/gene2symbol/all.log \"{config.gene_symbol_map}\""
 [rules.environment]
 conda = "envs/biomart.yaml"
 
 [[rules]]
 name = "gene_2_symbol_normcounts"
-description = "Annotate gene symbols via Ensembl biomaRt for the DESeq2 normalized counts (upstream gene_2_symbol on results/deseq2/normcounts.tsv)"
+description = "Annotate gene symbols via Ensembl biomaRt or the offline config.gene_symbol_map for the DESeq2 normalized counts (upstream gene_2_symbol on results/deseq2/normcounts.tsv)"
 input = ["results/deseq2/normcounts.tsv"]
 output = ["results/deseq2/normcounts.symbol.tsv"]
-script = "scripts/gene2symbol.R {input[0]} {output[0]} {config.biomart_species} logs/gene2symbol/normcounts.log"
+script = "scripts/gene2symbol.R {input[0]} {output[0]} {config.biomart_species} logs/gene2symbol/normcounts.log \"{config.gene_symbol_map}\""
 [rules.environment]
 conda = "envs/biomart.yaml"
 
 [[rules]]
 name = "gene_2_symbol_diffexp"
-description = "Annotate gene symbols via Ensembl biomaRt for each DESeq2 contrast table (upstream gene_2_symbol on results/diffexp/{contrast}.diffexp.tsv)"
+description = "Annotate gene symbols via Ensembl biomaRt or the offline config.gene_symbol_map for each DESeq2 contrast table (upstream gene_2_symbol on results/diffexp/{contrast}.diffexp.tsv)"
 scatter = { variable = "contrast", values_from = "config.contrasts" }
 input = ["results/diffexp/{contrast}.diffexp.tsv"]
 output = ["results/diffexp/{contrast}.diffexp.symbol.tsv"]
-script = "scripts/gene2symbol.R {input[0]} {output[0]} {config.biomart_species} logs/gene2symbol/{contrast}.diffexp.log"
+script = "scripts/gene2symbol.R {input[0]} {output[0]} {config.biomart_species} logs/gene2symbol/{contrast}.diffexp.log \"{config.gene_symbol_map}\""
 [rules.environment]
 conda = "envs/biomart.yaml"
 

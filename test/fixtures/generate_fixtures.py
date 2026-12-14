@@ -13,6 +13,10 @@ express genes g1–g200 (treated), giving DESeq2
 a real two-condition signal. Half the reads are spliced across two exons
 so STAR junction handling is exercised.
 
+It also writes reference/gene_symbol_map.tsv, a SYNTHETIC gene-id -> symbol
+map for the offline `gene_symbol_map` path (gene ids g1..g400 mapped to
+SYN1..SYN400; not real gene symbols).
+
 Regenerate with:  python3 test/fixtures/generate_fixtures.py
 """
 import gzip
@@ -179,11 +183,22 @@ def write_units(genome):
                 f2.write("\n".join(r2) + "\n")
 
 
+def write_symbol_map():
+    """Write the synthetic offline gene-id -> symbol map (not real genes)."""
+    os.makedirs(REF, exist_ok=True)
+    lines = ["gene_id\tsymbol"]
+    for i in range(1, len(GENES) + 1):
+        lines.append(f"g{i}\tSYN{i}")
+    with open(os.path.join(REF, "gene_symbol_map.tsv"), "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
 def main():
     genome = write_genome()
     write_gtf()
     write_units(genome)
-    print("star-deseq2 fixtures regenerated: genome + 4-gene GTF + 6 units x 150 pairs")
+    write_symbol_map()
+    print("star-deseq2 fixtures regenerated: genome + 400-gene GTF + 9 units x 4000 pairs + symbol map")
 
 
 if __name__ == "__main__":
