@@ -16,7 +16,8 @@ differential-expression analysis: it downloads the Ensembl reference genome
 and annotation (GRCh38, release 114), builds a STAR index, trims reads with
 fastp, aligns with STAR to produce sorted BAMs and per-gene counts, runs
 RSeQC QC plus a MultiQC report, builds the gene count matrix (collapsing
-technical replicates), annotates gene symbols via Ensembl biomaRt, and runs
+technical replicates), annotates gene symbols via Ensembl biomaRt (or a
+local offline gene-symbol map), and runs
 DESeq2 to produce normalized counts, PCA plots and per-contrast
 differential-expression results with ashr shrinkage and MA plots. Every tool
 is pinned to an exact version in conda environments, so results are
@@ -65,8 +66,11 @@ cd oxo-flow-rnaseq-star-deseq2
 - **Reference data** — none to download manually: the Ensembl reference
   genome FASTA and annotation GTF (GRCh38, release 114, configurable via
   `ref_species`/`ref_release`/`ref_build`) are fetched automatically at run
-  time, and `gene_2_symbol` queries Ensembl biomaRt — **network access
-  required** for both.
+  time, and `gene_2_symbol` queries Ensembl biomaRt by default — **network
+  access required** for both. For offline runs, point `genome_fasta` /
+  `annotation_gtf` at local files and set `gene_symbol_map` to a local
+  symbol map (see Configuration); the committed synthetic fixture map is
+  `test/fixtures/reference/gene_symbol_map.tsv`.
 - **Tools** — conda environments, all exact-pinned (`envs/*.yaml`): STAR
   2.7.11b, fastp 1.0.1, RSeQC 5.0.4, gffutils 0.13, pandas 2.3.2, MultiQC
   1.29, DESeq2 1.46.0 (r-stringr 1.5.1, r-ashr 2.2_63), biomaRt 2.62.0
@@ -123,6 +127,16 @@ reads land at `<raw_dir>/<unit-key>_R{1,2}.fastq.gz`), `bwa_index_activate`
 and `genome_faidx_activate` (index rules with no consumer in the default
 path). See the fidelity notes below for how these map to the upstream config.
 
+`gene_symbol_map` (default empty) selects how the three `gene_2_symbol_*`
+rules annotate symbols. Empty keeps the upstream behaviour: query Ensembl
+biomaRt over the network. Set it to a local two-column TSV with header
+`gene_id<TAB>symbol` to map gene ids to symbols offline with no network
+requests; unmatched gene ids are dropped and an empty symbol keeps the gene
+id (the same merge/fallback semantics as the biomaRt path). The committed
+`test/fixtures/reference/gene_symbol_map.tsv` is **synthetic test data**
+(gene ids `g1`–`g400` mapped to `SYN1`–`SYN400`, not real gene symbols) for
+the shipped fixture kit.
+
 ## Source
 
 Upstream: **[snakemake-workflows/rna-seq-star-deseq2](https://github.com/snakemake-workflows/rna-seq-star-deseq2)**
@@ -164,7 +178,7 @@ notes per row); they appear as `skip` in the default dry-run plan.
 | rseqc_readgc | `rseqc_readgc` | RSeQC 5.0.4 | `read_GC.py -i <bam> -o <prefix>` verbatim |
 | multiqc | `multiqc` | MultiQC 1.29 | multiqc wrapper verbatim: parent dirs of all inputs (incl. the junction-annotation log dir), `--no-data-dir --outdir results/qc --filename multiqc_report`. (In upstream's `rule all` — ported, not excluded.) |
 | count_matrix | `count_matrix` | pandas 2.3.2 | count-matrix.py logic identical (strandedness column pick 1/2/3, sample naming, `groupby(...).sum()` collapse of technical replicates); unit→(sample, strandedness) mapping read from `config/units.tsv` instead of snakemake params |
-| gene_2_symbol | `gene_2_symbol_counts` / `gene_2_symbol_normcounts` / `gene_2_symbol_diffexp` | biomaRt 2.62.0, r-tidyverse 2.0.0 | upstream is one wildcard-generic rule over `{prefix}`; the port makes the three call sites explicit (oxo-flow has no arbitrary `{prefix}` wildcard). `{contrast}` variant scatters per contrast. **Deviation (v3.1.2 sync):** upstream PR #105 replaced the manual mirror loop with biomaRt 2.68 auto mirror selection + `version=`; the port keeps the live-verified 2.62.0 pin + WAF fallback (issues #7/#10) — see the script header |
+| gene_2_symbol | `gene_2_symbol_counts` / `gene_2_symbol_normcounts` / `gene_2_symbol_diffexp` | biomaRt 2.62.0, r-tidyverse 2.0.0 | upstream is one wildcard-generic rule over `{prefix}`; the port makes the three call sites explicit (oxo-flow has no arbitrary `{prefix}` wildcard). `{contrast}` variant scatters per contrast. **Deviation (v3.1.2 sync):** upstream PR #105 replaced the manual mirror loop with biomaRt 2.68 auto mirror selection + `version=`; the port keeps the live-verified 2.62.0 pin + WAF fallback (issues #7/#10) — see the script header. Port extension: `config.gene_symbol_map` (default empty = biomaRt unchanged) reads a local `gene_id<TAB>symbol` TSV offline, preserving the merge/empty-symbol semantics (no env change) |
 | deseq2_init | `deseq2_init` | DESeq2 1.46.0 | deseq2-init.R logic identical (relevel base levels, batch-effect factors, default interaction model, `rowSums>1` filter, normalized counts); config values passed as CLI args |
 | pca | `pca_treatment_1` / `pca_treatment_2` / `pca_jointly_handled` | DESeq2 1.46.0 | plot-pca.R verbatim (`rlog(blind=FALSE)`, `plotPCA(intgroup=variable)`); one explicit rule per `pca_variables` entry (the engine's scatter does not substitute `{variable}` inside the script field), gated by `pca_activate` |
 | deseq2 | `deseq2` | DESeq2 1.46.0, r-ashr 2.2_63 | deseq2.R logic identical (list-form contrast = vof + level + base_level, ashr `lfcShrink`, `order(padj)`, MA plot); string-form contrasts ported via `contrast_exprs` (semicolon-joined R expressions parallel to `contrasts`, e.g. `list(c('a_vs_b', ...))`, evaluated `eval(parse(text = ...))` verbatim like upstream; entries must use single-quoted R strings and no semicolons); one instance per `contrasts` entry |
@@ -198,7 +212,10 @@ config at the coherent synthetic kit: `genome_fasta =
 "test/fixtures/reference/genes.gtf"`, `raw_dir =
 "test/fixtures/raw-synthetic"` (400 genes on a 320 kb genome, two
 treatment levels — 4000 read pairs per unit across 9 units, reads drawn
-from the transcripts with ~50% spliced pairs).
+from the transcripts with ~50% spliced pairs). That kit also includes the
+synthetic offline symbol map `test/fixtures/reference/gene_symbol_map.tsv`
+(`g1`–`g400` → `SYN1`–`SYN400`, not real gene symbols) for
+`gene_symbol_map = "test/fixtures/reference/gene_symbol_map.tsv"`.
 Upstream demo-data FASTQ paths (`A.1.fq.gz` etc.) were renamed to this
 convention — data-path substitution only. `config/units.tsv` keeps the
 upstream columns (`sample_name`, `unit_name`, `fq1`, `fq2`, `sra`,

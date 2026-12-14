@@ -36,14 +36,24 @@
 # failures that motivated the upstream rewrite. See the main.oxoflow header
 # for the full sync record.
 #
-# Usage: gene2symbol.R <input.tsv> <output.tsv> <species> <log>
+# Offline symbol map (optional, config key `gene_symbol_map`): when the
+# fifth argument is non-empty, no Ensembl/biomaRt request is made at all.
+# Symbols are read from a local two-column TSV with header
+# `gene_id<TAB>symbol`; the rest of the pipeline is unchanged, so missing
+# ids are dropped by the merge and an empty symbol keeps the gene id.
+#
+# Usage: gene2symbol.R <input.tsv> <output.tsv> <species> <log> [gene_symbol_map]
 #   species: biomaRt dataset suffix, e.g. "hsapiens" (upstream
-#            get_bioc_species_name(): homo_sapiens -> hsapiens)
+#            get_bioc_species_name(): homo_sapiens -> hsapiens); unused
+#            when gene_symbol_map is set
+#   gene_symbol_map: optional local TSV map (header gene_id<TAB>symbol).
+#            Empty or omitted = query biomaRt (the upstream behaviour).
 args <- commandArgs(trailingOnly = TRUE)
 in_file <- args[[1]]
 out_file <- args[[2]]
 species <- args[[3]]
 log_file <- args[[4]]
+gene_symbol_map <- if (length(args) >= 5) args[[5]] else ""
 
 dir.create(dirname(log_file), showWarnings = FALSE, recursive = TRUE)
 log <- file(log_file, open = "wt")
@@ -54,6 +64,35 @@ library(biomaRt)
 library(tidyverse)
 # useful error messages upon aborting
 library("cli")
+
+# Read a local gene-id -> symbol map (TSV, header gene_id<TAB>symbol).
+# Returns a data frame with biomaRt::getBM()'s column names so the merge
+# and empty-symbol fallback below behave identically to the online path:
+# ids absent from the map are dropped, an empty symbol keeps the gene id.
+# Malformed headers and duplicate gene ids are rejected loudly instead of
+# producing a non-deterministic mapping.
+read_gene_symbol_map <- function(map_file) {
+  if (!file.exists(map_file)) {
+    stop("gene_symbol_map file does not exist: ", map_file)
+  }
+  map <- read.table(
+    map_file, sep = '\t', header = TRUE, colClasses = "character",
+    quote = "", comment.char = "", na.strings = character(0),
+    stringsAsFactors = FALSE
+  )
+  if (!identical(colnames(map), c("gene_id", "symbol"))) {
+    stop("gene_symbol_map must be a two-column TSV with header ",
+         "'gene_id<TAB>symbol': ", map_file)
+  }
+  dup <- unique(map$gene_id[duplicated(map$gene_id)])
+  if (length(dup) > 0) {
+    stop("gene_symbol_map has duplicate gene_id values (",
+         paste(dup, collapse = ", "), "): ", map_file)
+  }
+  data.frame(ensembl_gene_id = map$gene_id,
+             external_gene_name = map$symbol,
+             stringsAsFactors = FALSE)
+}
 
 # --- WAF-resilient fallback (self-contained; used only on exhaustion) ---
 # Reproduces useDataset's slot population and re-points all biomaRt
@@ -135,10 +174,11 @@ library("cli")
 # of very frequent "Internal Server Error"s).
 # On exhaustion (waf_fallback_required) the
 # browser-UA fallback takes over below.
+offline_map <- nzchar(gene_symbol_map)
 mart <- "useast"
 rounds <- 0
 waf_fallback_required <- FALSE
-while ( class(mart)[[1]] != "Mart" && !waf_fallback_required ) {
+while ( !offline_map && class(mart)[[1]] != "Mart" && !waf_fallback_required ) {
   mart <- tryCatch(
     {
       # done here, because error function does not
@@ -177,7 +217,10 @@ while ( class(mart)[[1]] != "Mart" && !waf_fallback_required ) {
 
 df <- read.table(in_file, sep='\t', header=1)
 
-g2g <- if (class(mart)[[1]] == "Mart") {
+g2g <- if (offline_map) {
+  message("gene_symbol_map set: reading symbols offline from ", gene_symbol_map)
+  read_gene_symbol_map(gene_symbol_map)
+} else if (class(mart)[[1]] == "Mart") {
   biomaRt::getBM(
       attributes = c( "ensembl_gene_id",
                       "external_gene_name"),
