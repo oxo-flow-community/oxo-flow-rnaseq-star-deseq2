@@ -17,14 +17,20 @@ It also writes reference/gene_symbol_map.tsv, a SYNTHETIC gene-id -> symbol
 map for the offline `gene_symbol_map` path (gene ids g1..g400 mapped to
 SYN1..SYN400; not real gene symbols).
 
+The reads are written once to raw/ (the default config `raw_dir`);
+raw-synthetic/ is a committed symlink alias of raw/ (no duplicate copy).
+The gzip streams are deterministic (mtime=0) so regeneration is reproducible.
+
 Regenerate with:  python3 test/fixtures/generate_fixtures.py
 """
 import gzip
+import io
 import os
 import random
+from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RAW = os.path.join(HERE, "raw-synthetic")
+RAW = os.path.join(HERE, "raw")
 REF = os.path.join(HERE, "reference")
 READ_LEN = 100
 PAIRS_PER_UNIT = 4000
@@ -60,13 +66,16 @@ for _u in ("A-lane1", "A-lane2", "B-lane1", "F-lane1", "G-lane1"):
     UNITS[_u] = (_LOW_T1, _HIGH_T1)  # treatment_1 = untreated
 for _u in ("C-lane1", "D-lane1", "E-lane1", "H-lane1"):
     UNITS[_u] = (_HIGH_T1, _LOW_T1)  # treatment_1 = treated
-# unit -> library strandedness (mirrors config/units.tsv). The reverse
-# protocol (TruSeq) sequences R1 as ANTISENSE of the RNA — live: R1 was
-# emitted as the sense transcript, so STAR's reverse-stranded column
-# counted nothing for the '-' genes and the DESeq2 matrix had zero
-# columns for the D/E units.
+# unit -> library strandedness (mirrors config/units.tsv exactly). The
+# reverse protocol (TruSeq) sequences R1 as ANTISENSE of the RNA — live:
+# R1 was emitted as the sense transcript, so STAR's reverse-stranded
+# column counted nothing for the '-' genes and the DESeq2 matrix had zero
+# columns for the D/E units. "yes" (forward-stranded) and "none"
+# (unstranded) share the R1-sense / R2-antisense layout: count-matrix
+# reads STAR column 2 for "yes" and the unstranded column 1 for "none",
+# so both count these reads correctly.
 PROTOCOL = {
-    "A-lane1": "yes", "A-lane2": "yes", "B-lane1": "yes",
+    "A-lane1": "yes", "A-lane2": "yes", "B-lane1": "none",
     "C-lane1": "none", "D-lane1": "reverse", "E-lane1": "reverse",
     "F-lane1": "yes", "G-lane1": "yes", "H-lane1": "reverse",
 }
@@ -149,11 +158,23 @@ def draw_read(genome, gene, rng):
     return genome[s - 1 : s - 1 + READ_LEN]
 
 
+@contextmanager
+def open_fastq_gz(path):
+    """Open a deterministic gzip text stream (header mtime=0)."""
+    with open(path, "wb") as raw:
+        gz = gzip.GzipFile(
+            filename=os.path.basename(path), mode="wb", fileobj=raw, mtime=0
+        )
+        with gz:
+            with io.TextIOWrapper(gz, encoding="utf-8", newline="\n") as fh:
+                yield fh
+
+
 def write_units(genome):
-    # Both raw/ (the config default) and raw-synthetic/ (the documented
-    # synthetic set) receive the same generated reads — either path is
-    # coherent with the generated reference.
+    # Writes the single canonical copy under raw/ (the config default);
+    # raw-synthetic/ is a symlink alias of raw/, so no duplicate files.
     rng = random.Random(SEED + 7)
+    os.makedirs(RAW, exist_ok=True)
     for unit, (high_genes, low_genes) in UNITS.items():
         r1, r2 = [], []
         for i in range(PAIRS_PER_UNIT):
@@ -171,16 +192,15 @@ def write_units(genome):
                 r1.append(f"@{unit}_{i}/1\n{revcomp(tx)}\n+\n{'J' * READ_LEN}")
                 r2.append(f"@{unit}_{i}/2\n{mutate(mate, rng)}\n+\n{'J' * READ_LEN}")
             else:
-                # R1 = sense, R2 = antisense (forward protocol / unstranded)
+                # R1 = sense, R2 = antisense ("yes" forward / "none" unstranded)
                 r1.append(f"@{unit}_{i}/1\n{tx}\n+\n{'J' * READ_LEN}")
                 r2.append(f"@{unit}_{i}/2\n{revcomp(mutate(mate, rng))}\n+\n{'J' * READ_LEN}")
-        for d in (RAW, os.path.join(HERE, "raw")):
-            os.makedirs(d, exist_ok=True)
-            with gzip.open(os.path.join(d, f"{unit}_R1.fastq.gz"), "wt") as f1, gzip.open(
-                os.path.join(d, f"{unit}_R2.fastq.gz"), "wt"
-            ) as f2:
-                f1.write("\n".join(r1) + "\n")
-                f2.write("\n".join(r2) + "\n")
+        path1 = os.path.join(RAW, f"{unit}_R1.fastq.gz")
+        path2 = os.path.join(RAW, f"{unit}_R2.fastq.gz")
+        with open_fastq_gz(path1) as f1:
+            f1.write("\n".join(r1) + "\n")
+        with open_fastq_gz(path2) as f2:
+            f2.write("\n".join(r2) + "\n")
 
 
 def write_symbol_map():

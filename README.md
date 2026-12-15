@@ -160,12 +160,12 @@ notes per row); they appear as `skip` in the default dry-run plan.
 
 | Upstream rule | oxo-flow rule | Tool (version) | Notes |
 |---|---|---|---|
-| get_genome | `get_genome` | curl (system) + Ensembl FTP/HTTPS | ensembl-sequence wrapper: primary_assembly URL with toplevel fallback; probe/fallback restructured into shell, HTTPS branch only (upstream also probes FTP) |
-| get_annotation | `get_annotation` | curl (system) + Ensembl FTP/HTTPS | ensembl-annotation wrapper, identical URL + `gzip -d` logic |
-| star_index | `star_index` | STAR 2.7.11b | star/index wrapper verbatim; tmpdir moved to `.oxo-flow/tmp/star_index` |
+| get_genome | `get_genome` | curl (system) + Ensembl FTP/HTTPS | ensembl-sequence wrapper: primary_assembly URL with toplevel fallback; probe/fallback restructured into shell, HTTPS branch only (upstream also probes FTP); fail-closed strict shell: resumable `.part` (HTTP 416 restart), `gzip -t` + FASTA header validation, temp-file + atomic mv, valid existing output kept on rerun |
+| get_annotation | `get_annotation` | curl (system) + Ensembl FTP/HTTPS | ensembl-annotation wrapper, identical URL + `gzip -d` logic; same fail-closed validation as `get_genome` plus GTF 9-field sanity check |
+| star_index | `star_index` | STAR 2.7.11b | star/index wrapper verbatim; tmpdir moved to a per-run `mktemp -d work/star_index.*` scratch (outside the engine checkpoint state), strict shell + sentinel check |
 | fastp_pe | `fastp_pe` | fastp 1.0.1 | fastp wrapper verbatim (extra + adapters + reads + trimmed + json + html ordering); upstream per-unit `fastp_adapters`/`fastp_extra` lookup() columns → per-unit `{meta.fastp_adapters}`/`{meta.fastp_extra}` from the units sheet (`config/units.tsv`), with the global `[config] fastp_adapters`/`fastp_extra` as per-unit defaults (empty column → global value, both equal upstream defaults) |
-| star_align | `star_align` (+ `star_align_raw`, `star_align_se`, `star_align_se_raw`) | STAR 2.7.11b | star/align wrapper verbatim: `--outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "<gtf>"` in the upstream extra-string order, `--readFilesCommand gunzip -c`, `--outStd BAM_SortedByCoordinate` to the BAM, `cat` of ReadsPerGene/SJ/Logs out of the tmp prefix. Upstream's one rule takes trimmed or raw, one or two reads per sample (get_fq + units.tsv); engine rules have fixed input patterns, so the port makes the 2×2 matrix explicit: PE-trimmed (default), PE-raw (`trimming_activate = false`), SE-trimmed, SE-raw — each gated so exactly one variant is active |
-| get_sra | `get_sra` | sra-tools 3.2.1 | fasterq-dump wrapper verbatim (`-x`, tmpdir via `mktemp -d`, log `logs/get-sra/{sample}.log`); per-unit auto-feed ported via the units sheet `sra` column: `{meta.sra}` routes each unit to its own accession, gated on `config.sra_accessions != ''` as the master switch (default empty → skip; upstream triggers per unit from the same column). Deviation: upstream writes uncompressed `sra/{accession}_1.fastq` and get_units_fastqs binds them as inputs; the port gzips into `<raw_dir>/<unit-key>_R{1,2}.fastq.gz` (the raw_dir naming convention) so the trimming/alignment rules consume the reads without per-unit input binding. On engines < 0.17.0 keep the default empty `sra_accessions` — the per-unit auto-feed requires the `{meta.*}` binding (oxo-flow >= 0.17.0) |
+| star_align | `star_align` (+ `star_align_raw`, `star_align_se`, `star_align_se_raw`) | STAR 2.7.11b | star/align wrapper verbatim: `--outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "<gtf>"` in the upstream extra-string order, `--readFilesCommand gunzip -c`, `--outStd BAM_SortedByCoordinate` to the BAM; STAR runs in a fresh `mktemp -d work/star_align_<sample>.*` scratch (outside the engine checkpoint state) and the ReadsPerGene/SJ/Logs/BAM outputs are validated (non-empty, BAM gzip magic, final STAR log) before being moved into `results/` with `mv -f` under `set -euo pipefail`. Upstream's one rule takes trimmed or raw, one or two reads per sample (get_fq + units.tsv); engine rules have fixed input patterns, so the port makes the 2×2 matrix explicit: PE-trimmed (default), PE-raw (`trimming_activate = false`), SE-trimmed, SE-raw — each gated so exactly one variant is active |
+| get_sra | `get_sra` | sra-tools 3.2.1 | fasterq-dump wrapper verbatim (`-x`, tmpdir via `mktemp -d`, log `logs/get-sra/{sample}.log`); per-unit auto-feed ported via the units sheet `sra` column: `{meta.sra}` routes each unit to its own accession, gated on `config.sra_accessions != ''` as the master switch (default empty → skip; upstream triggers per unit from the same column). Deviation: upstream writes uncompressed `sra/{accession}_1.fastq` and get_units_fastqs binds them as inputs; the port gzips into `<raw_dir>/<unit-key>_R{1,2}.fastq.gz` (the raw_dir naming convention) so the trimming/alignment rules consume the reads without per-unit input binding. Strict shell: fasterq-dump failure exits nonzero, the two FASTQs are validated (non-empty, FASTQ header) before gzip, written to temp files and moved into place; the temp dir is removed by an EXIT trap. On engines < 0.17.0 keep the default empty `sra_accessions` — the per-unit auto-feed requires the `{meta.*}` binding (oxo-flow >= 0.17.0) |
 | fastp_se | `fastp_se` | fastp 1.0.1 | fastp wrapper verbatim (single-end arg set: `--in1 --out1 --failed_out --json --html`); gated on `single_end && trimming_activate` (default off). Deviation: upstream writes the shared `{sample}-{unit}.json` for both SE and PE; the port names the SE report `{sample}_single.json` because two rules must not share an output file here |
 | rseqc_gtf2bed | `rseqc_gtf2bed` | gffutils 0.13 | gtf2bed.py ported to CLI args; `annotation.db` is `temp_output` (= upstream `temp()`) |
 | rseqc_junction_annotation | `rseqc_junction_annotation` | RSeQC 5.0.4 | `junction_annotation.py -q 255 -i <bam> -r <bed> -o <prefix>` verbatim |
@@ -199,23 +199,26 @@ demo sheet ships with the port, extended with replicate units F/G/H so every
 treatment combination has ≥2 samples (a DESeq2 run requirement): 8 samples
 (A–H), 9 units (A-lane1, A-lane2, B–H lane1). Raw reads live at
 `<raw_dir>/<unit-key>_R1.fastq.gz` / `_R2.fastq.gz` (`[config] raw_dir`
-defaults to `test/fixtures/raw/`, which contains tiny synthetic reads so the
+defaults to `test/fixtures/raw/`, the coherent synthetic fixture kit, so the
 dry-run resolves every input; point it at your data, e.g. `raw_dir = "raw"`).
-Note the committed fixtures are random-sequence reads (size only, not
-science): aligned against the real GRCh38 reference they yield ~0% mapping,
-so a full run on the default `raw_dir` will abort at
-`rseqc_junction_annotation` (zero splice junctions — the rule now handles
-this, but the downstream count matrix is still all-zero and DESeq2 has no
-signal). For a tiny end-to-end run WITH real alignment/DE signal, point the
-config at the coherent synthetic kit: `genome_fasta =
+The committed `test/fixtures/raw/` reads are synthetic (400 genes on a
+320 kb genome, two treatment levels — 4000 read pairs per unit across 9
+units, reads drawn from the transcripts with ~50% spliced pairs) and are
+coherent with the tiny committed reference in `test/fixtures/reference/`.
+`test/fixtures/raw-synthetic/` is a symlink alias of `test/fixtures/raw/`
+(kept for existing command lines); there is no separate duplicate copy.
+Because the default config leaves `genome_fasta`/`annotation_gtf` empty, a
+default full run downloads the real GRCh38 Ensembl reference, against which
+these tiny synthetic reads have no meaningful alignment/DE signal. For a
+tiny end-to-end run WITH real alignment/DE signal, point the config at the
+local reference kit: `genome_fasta =
 "test/fixtures/reference/genome.fa"`, `annotation_gtf =
-"test/fixtures/reference/genes.gtf"`, `raw_dir =
-"test/fixtures/raw-synthetic"` (400 genes on a 320 kb genome, two
-treatment levels — 4000 read pairs per unit across 9 units, reads drawn
-from the transcripts with ~50% spliced pairs). That kit also includes the
-synthetic offline symbol map `test/fixtures/reference/gene_symbol_map.tsv`
-(`g1`–`g400` → `SYN1`–`SYN400`, not real gene symbols) for
-`gene_symbol_map = "test/fixtures/reference/gene_symbol_map.tsv"`.
+"test/fixtures/reference/genes.gtf"` (`raw_dir` already defaults to
+`test/fixtures/raw`; `test/fixtures/raw-synthetic` resolves to the same
+files). That kit also includes the synthetic offline symbol map
+`test/fixtures/reference/gene_symbol_map.tsv` (`g1`–`g400` →
+`SYN1`–`SYN400`, not real gene symbols) for `gene_symbol_map =
+"test/fixtures/reference/gene_symbol_map.tsv"`.
 Upstream demo-data FASTQ paths (`A.1.fq.gz` etc.) were renamed to this
 convention — data-path substitution only. `config/units.tsv` keeps the
 upstream columns (`sample_name`, `unit_name`, `fq1`, `fq2`, `sra`,
@@ -232,9 +235,13 @@ to the global config defaults (upstream `lookup()` semantics).
 bash test/run.sh
 ```
 
-Runs `validate`, `lint`, a dry-run with the default config and a debug check
-that expanded commands contain no literal wildcards. Must exit 0 — the CI
-badge above runs the same script.
+Runs `validate`, `lint`, a dry-run with the default config and offline checks
+(no network): expanded shells contain no literal placeholders and carry the
+expected strict-mode / work-scratch conventions; download shells fail closed
+on stub curl/gzip failures without leaving truncated outputs; STAR failure
+leaves no declared outputs; fixture units/strandedness/reference/README
+truth agrees and the committed fixtures are deterministic. Must exit 0 — the
+CI badge above runs the same script.
 
 ## License
 
