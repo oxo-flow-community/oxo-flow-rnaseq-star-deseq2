@@ -214,19 +214,48 @@ output = ["resources/genome.fasta"]
 # retries, so long downloads converge instead of losing all progress.
 # Fail-closed: strict shell, an exhausted retry loop or a truncated/invalid
 # archive exits nonzero; the .part is kept for resume until gzip -t passes,
-# the extracted FASTA is validated (non-empty, starts with '>') in a temp
-# file and only then moved into place. A complete valid output is kept on
-# reruns (--rerun), and an already-complete .part is accepted without a
-# ranged request (curl would answer HTTP 416 and loop otherwise).
+# the extracted FASTA is validated structurally (trailing newline, every
+# record has a header line and non-empty sequence) in a temp file and only
+# then moved into place. A valid local override is validated before an
+# atomic temp+mv copy so a bad override cannot destroy a good output. A
+# structurally valid output is kept on reruns (--rerun), and an
+# already-complete .part is accepted without a ranged request. curl 7.x
+# reports HTTP 416 on a resumed complete/oversized .part as a nonzero exit
+# with "416" on stderr, while curl 8.x returns success without touching the
+# stale .part; both paths discard the bad .part and restart from byte 0 once.
 shell = """
 set -euo pipefail
+valid_fasta() {
+    f="$1"
+    if [ ! -s "$f" ]; then return 1; fi
+    if [ "$(tail -c 1 "$f" | od -An -tx1 | tr -d '[:space:]')" != "0a" ]; then return 1; fi
+    awk '
+    BEGIN { records = 0; seq = 0 }
+    /^>/ {
+        if (NR > 1 && seq == 0) { exit 1 }
+        if ($0 !~ /^>[^[:space:]]/) { exit 1 }
+        records++; seq = 0; next
+    }
+    {
+        if (NR == 1) { exit 1 }
+        if ($0 == "" || $0 ~ /[^A-Za-z*.-]/) { exit 1 }
+        seq++
+    }
+    END { if (records == 0 || seq == 0) exit 1 }
+    ' "$f"
+}
 mkdir -p logs resources
 if [ -n "{config.genome_fasta}" ]; then
-    cp "{config.genome_fasta}" resources/genome.fasta
-    if [ ! -s resources/genome.fasta ] || [ "$(head -c 1 resources/genome.fasta)" != ">" ]; then
-        echo "ERROR: genome_fasta is empty or not a FASTA file" >&2
+    src="{config.genome_fasta}"
+    if ! valid_fasta "$src"; then
+        echo "ERROR: genome_fasta is missing, empty, or not a structurally valid FASTA" >&2
         exit 1
     fi
+    tmp=resources/genome.fasta.tmp.$$
+    trap 'rm -f "$tmp"' EXIT
+    cp "$src" "$tmp"
+    mv -f "$tmp" resources/genome.fasta
+    trap - EXIT
 else
     {
         out=resources/genome.fasta
@@ -234,8 +263,8 @@ else
         tmp="$out.tmp.$$"
         err=""
         trap 'rm -f "$tmp" "$err"' EXIT
-        if [ -s "$out" ] && [ "$(head -c 1 "$out")" = ">" ]; then
-            echo "resources/genome.fasta already present and valid; skipping download"
+        if valid_fasta "$out"; then
+            echo "resources/genome.fasta already present and structurally valid; skipping download"
         else
             rm -f "$out"
             probe=$(curl -fsIL --connect-timeout 30 --max-time 60 {config.genome_url} >/dev/null 2>&1 && echo ok || echo fail)
@@ -245,15 +274,31 @@ else
             else
                 err=$(mktemp)
                 got=0
+                restarted=0
                 for i in $(seq 1 40); do
+                    had_part=0
+                    if [ -f "$part" ]; then had_part=1; fi
                     if curl -fL -C - --connect-timeout 30 -o "$part" "$url" 2>"$err"; then
-                        got=1
+                        if gzip -t "$part" 2>/dev/null; then
+                            got=1
+                            break
+                        fi
+                        if [ "$had_part" -eq 1 ] && [ "$restarted" -eq 0 ]; then
+                            echo "curl reported success but the resumed archive is not valid gzip (HTTP 416); discarding $part and restarting from byte 0" >&2
+                            rm -f "$part"
+                            restarted=1
+                            continue
+                        fi
+                        echo "ERROR: downloaded archive failed gzip integrity validation: $part" >&2
+                        rm -f "$part"
+                        got=0
                         break
                     fi
                     cat "$err" >&2
                     if grep -q '416' "$err"; then
                         echo "HTTP 416 on resume; discarding $part and restarting from byte 0" >&2
                         rm -f "$part"
+                        restarted=1
                         continue
                     fi
                     echo "retry $i: curl failed, resuming" >&2
@@ -262,14 +307,9 @@ else
                 rm -f "$err"
                 [ "$got" -eq 1 ] || { echo "ERROR: download failed after 40 attempts: $url" >&2; exit 1; }
             fi
-            if ! gzip -t "$part"; then
-                echo "ERROR: downloaded archive is not complete/valid gzip: $part" >&2
-                rm -f "$part" "$tmp"
-                exit 1
-            fi
             gzip -dc "$part" > "$tmp"
-            if [ ! -s "$tmp" ] || [ "$(head -c 1 "$tmp")" != ">" ]; then
-                echo "ERROR: decompressed genome FASTA missing/empty or not starting with '>'" >&2
+            if ! valid_fasta "$tmp"; then
+                echo "ERROR: decompressed genome FASTA is empty or structurally invalid" >&2
                 rm -f "$part" "$tmp"
                 exit 1
             fi
@@ -288,19 +328,41 @@ description = "Download the Ensembl reference gene annotation GTF (upstream get_
 # swapping the fixture GTF left the stale copy in place and rseqc_gtf2bed
 # crashed on the old file). Empty for the download branch — the shell's
 # if/else picks the URL path in that case. Fail-closed like get_genome:
-# strict shell, gzip -t before extraction, GTF format sanity on the temp
-# output, and atomic mv into place only after validation.
+# strict shell, gzip -t before extraction, full structural GTF validation
+# (trailing newline, every non-comment record exactly 9 non-empty
+# tab-separated fields) on source/temp, and atomic mv into place only after
+# validation; a bad local override is rejected before touching a good output.
 input = ["{config.annotation_gtf}"]
 output = ["resources/genome.gtf"]
 shell = """
 set -euo pipefail
+valid_gtf() {
+    f="$1"
+    if [ ! -s "$f" ]; then return 1; fi
+    if [ "$(tail -c 1 "$f" | od -An -tx1 | tr -d '[:space:]')" != "0a" ]; then return 1; fi
+    awk '
+    BEGIN { FS = sprintf("%c", 9); rec = 0 }
+    /^#/ { next }
+    {
+        if (NF != 9) { exit 1 }
+        for (i = 1; i <= 9; i++) { if ($i == "") { exit 1 } }
+        rec++
+    }
+    END { if (rec == 0) exit 1 }
+    ' "$f"
+}
 mkdir -p logs resources
 if [ -n "{config.annotation_gtf}" ]; then
-    cp "{config.annotation_gtf}" resources/genome.gtf
-    if [ ! -s resources/genome.gtf ] || ! awk 'NF>=9{ok=1; exit} END{exit !ok}' resources/genome.gtf; then
-        echo "ERROR: annotation_gtf is empty or not a GTF (needs >=9 fields per record)" >&2
+    src="{config.annotation_gtf}"
+    if ! valid_gtf "$src"; then
+        echo "ERROR: annotation_gtf is missing, empty, or not a structurally valid GTF" >&2
         exit 1
     fi
+    tmp=resources/genome.gtf.tmp.$$
+    trap 'rm -f "$tmp"' EXIT
+    cp "$src" "$tmp"
+    mv -f "$tmp" resources/genome.gtf
+    trap - EXIT
 else
     {
         out=resources/genome.gtf
@@ -308,8 +370,8 @@ else
         tmp="$out.tmp.$$"
         err=""
         trap 'rm -f "$tmp" "$err"' EXIT
-        if [ -s "$out" ] && awk 'NF>=9{ok=1; exit} END{exit !ok}' "$out"; then
-            echo "resources/genome.gtf already present and valid; skipping download"
+        if valid_gtf "$out"; then
+            echo "resources/genome.gtf already present and structurally valid; skipping download"
         else
             rm -f "$out"
             if [ -f "$part" ] && gzip -t "$part" 2>/dev/null; then
@@ -317,15 +379,31 @@ else
             else
                 err=$(mktemp)
                 got=0
+                restarted=0
                 for i in $(seq 1 40); do
+                    had_part=0
+                    if [ -f "$part" ]; then had_part=1; fi
                     if curl -fL -C - --connect-timeout 30 -o "$part" "{config.annotation_url}" 2>"$err"; then
-                        got=1
+                        if gzip -t "$part" 2>/dev/null; then
+                            got=1
+                            break
+                        fi
+                        if [ "$had_part" -eq 1 ] && [ "$restarted" -eq 0 ]; then
+                            echo "curl reported success but the resumed archive is not valid gzip (HTTP 416); discarding $part and restarting from byte 0" >&2
+                            rm -f "$part"
+                            restarted=1
+                            continue
+                        fi
+                        echo "ERROR: downloaded archive failed gzip integrity validation: $part" >&2
+                        rm -f "$part"
+                        got=0
                         break
                     fi
                     cat "$err" >&2
                     if grep -q '416' "$err"; then
                         echo "HTTP 416 on resume; discarding $part and restarting from byte 0" >&2
                         rm -f "$part"
+                        restarted=1
                         continue
                     fi
                     echo "retry $i: curl failed, resuming" >&2
@@ -334,14 +412,9 @@ else
                 rm -f "$err"
                 [ "$got" -eq 1 ] || { echo "ERROR: download failed after 40 attempts: {config.annotation_url}" >&2; exit 1; }
             fi
-            if ! gzip -t "$part"; then
-                echo "ERROR: downloaded archive is not complete/valid gzip: $part" >&2
-                rm -f "$part" "$tmp"
-                exit 1
-            fi
             gzip -dc "$part" > "$tmp"
-            if [ ! -s "$tmp" ] || ! awk 'NF>=9{ok=1; exit} END{exit !ok}' "$tmp"; then
-                echo "ERROR: decompressed annotation GTF missing/empty or not a GTF" >&2
+            if ! valid_gtf "$tmp"; then
+                echo "ERROR: decompressed annotation GTF is empty or structurally invalid" >&2
                 rm -f "$part" "$tmp"
                 exit 1
             fi
@@ -359,21 +432,35 @@ input = ["resources/genome.fasta", "resources/genome.gtf"]
 # Sentinel-file output: a half-built index directory must not satisfy
 # freshness (live: an ENOSPC-interrupted genomeGenerate left star_genome/
 # without genomeParameters.txt, the dir-exists check skipped the rebuild,
-# and star_align died with STAR's FATAL ERROR). STAR scratch lives in a
-# fresh mktemp dir under work/ (outside the engine checkpoint state) and
-# is removed on exit; strict shell + explicit sentinel validation.
+# and star_align died with STAR's FATAL ERROR). STAR builds the index in a
+# fresh mktemp dir under work/ (outside the engine checkpoint state), the
+# staged sentinel is validated, and only then is the old resources/star_genome
+# swapped out for the staged directory; a mktemp/STAR failure never removes
+# or invalidates an existing good index. Scratch is removed by an EXIT trap.
 output = ["resources/star_genome/genomeParameters.txt"]
 shell = """
 set -euo pipefail
-mkdir -p logs work resources/star_genome
-rm -f resources/star_genome/genomeParameters.txt
+mkdir -p logs work resources
 scratch=$(mktemp -d work/star_index.XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
-STAR --runThreadN {threads} --runMode genomeGenerate --genomeFastaFiles {input[0]} --sjdbGTFfile {input[1]} {config.star_index_extra} --outTmpDir "$scratch/STARtmp" --genomeDir resources/star_genome >> logs/star_index_genome.log 2>&1
-if [ ! -s resources/star_genome/genomeParameters.txt ]; then
+stage="$scratch/star_genome"
+mkdir -p "$stage"
+STAR --runThreadN {threads} --runMode genomeGenerate --genomeFastaFiles {input[0]} --sjdbGTFfile {input[1]} {config.star_index_extra} --outTmpDir "$scratch/STARtmp" --genomeDir "$stage" >> logs/star_index_genome.log 2>&1
+if [ ! -s "$stage/genomeParameters.txt" ]; then
     echo "ERROR: STAR genomeGenerate produced no genomeParameters.txt sentinel" >&2
     exit 1
 fi
+new=resources/star_genome.new.$$
+old=resources/star_genome.old.$$
+rm -rf "$new" "$old"
+mv "$stage" "$new"
+if [ -e resources/star_genome ]; then mv resources/star_genome "$old"; fi
+if ! mv "$new" resources/star_genome; then
+    if [ -e "$old" ] && [ ! -e resources/star_genome ]; then mv "$old" resources/star_genome || true; fi
+    echo "ERROR: failed to install staged STAR index" >&2
+    exit 1
+fi
+rm -rf "$old"
 """
 [rules.resources]
 threads = 4

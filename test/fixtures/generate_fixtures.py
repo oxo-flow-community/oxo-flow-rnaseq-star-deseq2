@@ -10,8 +10,9 @@ from one seed: a 320,000bp contig, a clean 400-gene / 800-transcript GTF
 100bp reads drawn from the transcripts — units A-lane1/A-lane2/B-lane1/
 F-lane1/G-lane1 express genes g201–g400 (untreated), units C/D/E/H-lane1
 express genes g1–g200 (treated), giving DESeq2
-a real two-condition signal. Half the reads are spliced across two exons
-so STAR junction handling is exercised.
+a real two-condition signal. About 17% of read pairs are spliced across
+two exons (50% of draws from the 134/400 two-exon genes), so STAR junction
+handling is exercised.
 
 It also writes reference/gene_symbol_map.tsv, a SYNTHETIC gene-id -> symbol
 map for the offline `gene_symbol_map` path (gene ids g1..g400 mapped to
@@ -72,8 +73,9 @@ for _u in ("C-lane1", "D-lane1", "E-lane1", "H-lane1"):
 # column counted nothing for the '-' genes and the DESeq2 matrix had zero
 # columns for the D/E units. "yes" (forward-stranded) and "none"
 # (unstranded) share the R1-sense / R2-antisense layout: count-matrix
-# reads STAR column 2 for "yes" and the unstranded column 1 for "none",
-# so both count these reads correctly.
+# uses 0-based STAR ReadsPerGene.out.tab column indices — 2 for "yes"
+# (STAR file column 3, read-1 strand) and 1 for "none" (STAR file column 2,
+# unstranded) — so both count these reads correctly.
 PROTOCOL = {
     "A-lane1": "yes", "A-lane2": "yes", "B-lane1": "none",
     "C-lane1": "none", "D-lane1": "reverse", "E-lane1": "reverse",
@@ -84,6 +86,7 @@ PROTOCOL = {
 def write_genome():
     rng = random.Random(SEED)
     seq = "".join(rng.choice("ACGT") for _ in range(320000))
+    os.makedirs(REF, exist_ok=True)
     with open(os.path.join(REF, "genome.fa"), "w") as fh:
         fh.write(">chrA\n")
         for i in range(0, len(seq), 60):

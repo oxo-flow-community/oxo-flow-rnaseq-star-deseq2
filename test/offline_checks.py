@@ -10,6 +10,7 @@ Called by test/run.sh (no network, no conda environments, no real STAR):
   truncated outputs; the success paths still install validated outputs.
 """
 import gzip
+import hashlib
 import os
 import re
 import runpy
@@ -163,7 +164,79 @@ def read_tsv(path):
     return [dict(zip(header, ln.split("\t"))) for ln in lines[1:]]
 
 
+EXPECTED_FIXTURE_SHA256 = {
+    "raw/A-lane1_R1.fastq.gz": "59594375519c792c70453d9839f7a8a0cc4011985ed7feecadb78381bd0c69ca",
+    "raw/A-lane1_R2.fastq.gz": "2e58267e7ba3efd6564c1e69527bf8d07a1b68664609013cfa071748a4d97ec1",
+    "raw/A-lane2_R1.fastq.gz": "dfc3f93ccee6c9a37efbe35616c4ad964037c8e10a5c08a7c1254c2d229f2b70",
+    "raw/A-lane2_R2.fastq.gz": "4639e1a96f90dda1612f4d26e6c4d35f41b62df36bab02aa6c42e3b45ad324a1",
+    "raw/B-lane1_R1.fastq.gz": "4e4db1efb114ff31a88bd0123bf113b162496984a26be41ada768b60210b95b0",
+    "raw/B-lane1_R2.fastq.gz": "a8f83e6c642206a94d36b2dea47115cb48c506b83154ceda0a4078b41ae915bb",
+    "raw/C-lane1_R1.fastq.gz": "eeac32284d98087f414589d2ea8805578e0f13fb70a8a6479350457ebbff3053",
+    "raw/C-lane1_R2.fastq.gz": "8b1dc40145295bdcb6fbb24085587ee7757b687762219d631f406f3812c3cf5f",
+    "raw/D-lane1_R1.fastq.gz": "ae86f71e1bc0d53441e251c13082be08892237f6a8fa09d8d5e442c227209ea4",
+    "raw/D-lane1_R2.fastq.gz": "0e7d5b69d6aa8399979f9eb47049d010608ef0291660775a0b9f2c87159d5b8d",
+    "raw/E-lane1_R1.fastq.gz": "a2deb3e6b50a10ebdbd291fb4d0bcccc0fc10a8076989ca548c7138d434823de",
+    "raw/E-lane1_R2.fastq.gz": "c127fe0b3ea526a4277982b3f2aac0ecb5d75d8c6723cee04a3d7aef0accbf30",
+    "raw/F-lane1_R1.fastq.gz": "987086b9a87fe9b59001d96bc6fff1dddc406bf603124b77e4e38fb34b020cb1",
+    "raw/F-lane1_R2.fastq.gz": "8bed860c4fa14f9cda1ae5a022eab60fa27d776a1d47eb65b7a40e57ad9df9c4",
+    "raw/G-lane1_R1.fastq.gz": "0f3770fdbf0b1ceb4a31f7f71b20ccef5aaec17b54af292b37a581c7f7b70a3c",
+    "raw/G-lane1_R2.fastq.gz": "9a3561b6ca103ab512dd9ce51527b4a03e2ef124fcc03ce8441c5983b29b4a1e",
+    "raw/H-lane1_R1.fastq.gz": "f22fb709f9c283a96d9194537a3e508370d558b4b4899b74f041d16ca66bc147",
+    "raw/H-lane1_R2.fastq.gz": "6427bed98dfc79d746fc5e283242aac1d4246f037d534ae746dfc311f2005718",
+    "reference/genome.fa": "f4dec631757fba7cdcd7e81f5990505a141a340157a2460b15d74f787fed8e29",
+    "reference/genes.gtf": "c182a6222ba7954bd18994c767ca0cbfae5c45fbca9907b556a50b5270097e9c",
+    "reference/gene_symbol_map.tsv": "39eccdf2ca37fe6b207b74a8171e407ec978d0a84a865e9ac9d65bf410a87b2a",
+}
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_fixture_checksums_and_regeneration():
+    fixtures = os.path.join(ROOT, "test", "fixtures")
+    for rel, want in sorted(EXPECTED_FIXTURE_SHA256.items()):
+        path = os.path.join(fixtures, rel)
+        check(os.path.isfile(path), "missing fixture " + rel)
+        got = sha256_file(path)
+        check(got == want, "fixture checksum mismatch for {}: {}".format(rel, got))
+
+    gen_src = os.path.join(fixtures, "generate_fixtures.py")
+    work = tempfile.mkdtemp(prefix="oxo-fixture-regen-")
+    try:
+        dest_fixtures = os.path.join(work, "fixtures")
+        os.makedirs(dest_fixtures)
+        gen_copy = os.path.join(dest_fixtures, "generate_fixtures.py")
+        with open(gen_src, "rb") as src, open(gen_copy, "wb") as dst:
+            dst.write(src.read())
+        p = subprocess.run(
+            [sys.executable, gen_copy],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        check(p.returncode == 0, "fixture regeneration failed: " + p.stderr)
+        for rel, want in sorted(EXPECTED_FIXTURE_SHA256.items()):
+            got_path = os.path.join(dest_fixtures, rel)
+            check(os.path.isfile(got_path), "regenerator did not write " + rel)
+            got = sha256_file(got_path)
+            check(
+                got == want,
+                "regenerated fixture differs from committed {}: {}".format(rel, got),
+            )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def check_fixtures():
+    check_fixture_checksums_and_regeneration()
     units_rows = read_tsv(os.path.join(ROOT, "config", "units.tsv"))
     sample_rows = read_tsv(os.path.join(ROOT, "config", "samples.tsv"))
     units = {r["unit_key"]: r for r in units_rows}
@@ -247,6 +320,20 @@ def check_fixtures():
         "raw-synthetic" in readme and "symlink" in readme,
         "README should document the raw-synthetic symlink alias",
     )
+    check(
+        "~50% spliced" not in readme and "~17% spliced" in readme,
+        "README should state the actual ~17% spliced-pair fraction",
+    )
+    gen_text = read_text(gen_path)
+    check(
+        "Half the reads are spliced" not in gen_text
+        and "About 17% of read pairs are spliced" in gen_text,
+        "generator docstring should state the actual ~17% spliced-pair fraction",
+    )
+    check(
+        "STAR file column 3" in gen_text and "0-based" in gen_text,
+        "generator strandedness comment should name the STAR file column accurately",
+    )
 
 
 STUB_CURL = """#!/bin/sh
@@ -264,18 +351,37 @@ if [ "${STUB_CURL_416_ONCE:-0}" = "1" ] && [ ! -f "${STUB_CURL_MARKER:-/nonexist
   touch "$STUB_CURL_MARKER"
   exit 22
 fi
+if [ "${STUB_CURL_416_SILENT_ONCE:-0}" = "1" ] && [ ! -f "${STUB_CURL_SILENT_MARKER:-/nonexistent}" ]; then
+  touch "$STUB_CURL_SILENT_MARKER"
+  exit 0
+fi
 cp "$STUB_CURL_PAYLOAD" "$out"
 exit 0
 """
 
 STUB_STAR = """#!/bin/sh
 prefix=""
+genome_dir=""
+run_mode=""
 prev=""
 for a in "$@"; do
   if [ "$prev" = "--outFileNamePrefix" ]; then prefix="$a"; fi
+  if [ "$prev" = "--genomeDir" ]; then genome_dir="$a"; fi
+  if [ "$prev" = "--runMode" ]; then run_mode="$a"; fi
   prev="$a"
 done
 if [ -n "${STUB_STAR_LOG:-}" ]; then echo "star $*" >> "$STUB_STAR_LOG"; fi
+if [ "$run_mode" = "genomeGenerate" ]; then
+  if [ -n "$genome_dir" ]; then
+    mkdir -p "$genome_dir"
+    printf 'partial-index\\n' > "$genome_dir/SA"
+  fi
+  if [ "${STUB_STAR_GENOME_FAIL:-0}" = "1" ]; then exit 1; fi
+  if [ "${STUB_STAR_GENOME_NOSENTINEL:-0}" = "1" ]; then exit 0; fi
+  printf 'genomeParameters version 2.7.11b\\n' > "$genome_dir/genomeParameters.txt"
+  printf 'indexed\\n' > "$genome_dir/SA"
+  exit 0
+fi
 if [ -n "$prefix" ]; then
   mkdir -p "$prefix"
   printf 'N_unmapped\\t0\\n' > "$prefix/ReadsPerGene.out.tab"
@@ -326,9 +432,10 @@ def make_stubs():
     return stubdir
 
 
-def run_shell(shell, cwd, stubdir, extra_env=None):
+def run_shell(shell, cwd, stubdir, extra_env=None, extra_path=None):
     env = os.environ.copy()
-    env["PATH"] = stubdir + os.pathsep + env.get("PATH", "")
+    prefix = (extra_path + os.pathsep) if extra_path else ""
+    env["PATH"] = prefix + stubdir + os.pathsep + env.get("PATH", "")
     if extra_env:
         env.update(extra_env)
     p = subprocess.run(
@@ -354,9 +461,34 @@ def assert_no_match(directory, prefix, msg):
                 fail(msg + " (left " + name + ")")
 
 
-def check_download_fail_closed(shells, stubdir):
+def render_override_shell(src_rules, rule, replacements):
+    shell = src_rules[rule]["shell"]
+    for key, val in replacements.items():
+        shell = shell.replace(key, val)
+    check("{config." not in shell, "{} override placeholders left".format(rule))
+    return shell
+
+
+def check_download_fail_closed(shells, src_rules, stubdir):
     genome_shell = shells["get_genome"]
     ann_shell = shells["get_annotation"]
+    genome_override = render_override_shell(
+        src_rules,
+        "get_genome",
+        {
+            "{config.genome_fasta}": "override.fa",
+            "{config.genome_url}": "https://example.invalid/genome.fa.gz",
+            "{config.genome_url_toplevel}": "https://example.invalid/toplevel.fa.gz",
+        },
+    )
+    ann_override = render_override_shell(
+        src_rules,
+        "get_annotation",
+        {
+            "{config.annotation_gtf}": "override.gtf",
+            "{config.annotation_url}": "https://example.invalid/genes.gtf.gz",
+        },
+    )
     work = tempfile.mkdtemp(prefix="oxo-dl-")
     try:
         # 1. all curl attempts fail: nonzero, no output, no temp leftovers.
@@ -487,7 +619,208 @@ def check_download_fail_closed(shells, stubdir):
             "get_genome did not restart once after HTTP 416",
         )
 
-        # 7. GTF sanity: valid gzip but not a GTF must be rejected.
+        # 7. curl 8.x silent-416 behavior: rc 0 leaves stale .part invalid;
+        # a preexisting bad .part must trigger a restart from byte 0.
+        d = os.path.join(work, "http-416-silent")
+        os.makedirs(os.path.join(d, "resources"))
+        with open(os.path.join(d, "resources", "genome.fasta.part"), "wb") as fh:
+            fh.write(b"stale-partial-tail")
+        payload = os.path.join(d, "good.fa.gz")
+        write_gz(payload, b">chrA\nGGGG\n")
+        curl_log = os.path.join(d, "curl.log")
+        rc, _, err = run_shell(
+            genome_shell,
+            d,
+            stubdir,
+            {
+                "STUB_CURL_PAYLOAD": payload,
+                "STUB_CURL_FAIL": "0",
+                "STUB_CURL_416_SILENT_ONCE": "1",
+                "STUB_CURL_SILENT_MARKER": os.path.join(d, "seen-silent416"),
+                "STUB_CURL_LOG": curl_log,
+            },
+        )
+        check(rc == 0, "get_genome did not recover from curl-8 silent 416: " + err)
+        with open(os.path.join(d, "resources", "genome.fasta"), "rb") as fh:
+            check(fh.read() == b">chrA\nGGGG\n", "silent-416 recovery content mismatch")
+        check(
+            len(read_text(curl_log).splitlines()) == 2,
+            "get_genome did not restart once after curl-8 silent 416",
+        )
+
+        # 8. valid gzip but structurally invalid FASTA payload is rejected.
+        d = os.path.join(work, "non-fasta-gzip")
+        os.makedirs(d)
+        payload = os.path.join(d, "bad.fa.gz")
+        write_gz(payload, b"not a fasta file\n")
+        rc, _, _ = run_shell(
+            genome_shell,
+            d,
+            stubdir,
+            {"STUB_CURL_PAYLOAD": payload, "STUB_CURL_FAIL": "0"},
+        )
+        check(rc != 0, "get_genome accepted a gzip payload that is not FASTA")
+        check(
+            not os.path.exists(os.path.join(d, "resources", "genome.fasta")),
+            "get_genome wrote output from non-FASTA gzip",
+        )
+
+        # 9. legacy truncated existing FASTA (no trailing newline) is
+        # rejected and redownloaded, not skipped.
+        d = os.path.join(work, "legacy-truncated-fasta")
+        os.makedirs(os.path.join(d, "resources"))
+        with open(os.path.join(d, "resources", "genome.fasta"), "wb") as fh:
+            fh.write(b">chrA\nACGTAC")
+        payload = os.path.join(d, "good.fa.gz")
+        write_gz(payload, b">chrA\nNEWSEQUENCE\n")
+        curl_log = os.path.join(d, "curl.log")
+        rc, _, err = run_shell(
+            genome_shell,
+            d,
+            stubdir,
+            {
+                "STUB_CURL_PAYLOAD": payload,
+                "STUB_CURL_FAIL": "0",
+                "STUB_CURL_LOG": curl_log,
+            },
+        )
+        check(rc == 0, "get_genome did not redownload legacy truncated output: " + err)
+        check(os.path.exists(curl_log), "get_genome skipped legacy truncated output")
+        with open(os.path.join(d, "resources", "genome.fasta"), "rb") as fh:
+            check(fh.read() == b">chrA\nNEWSEQUENCE\n", "legacy FASTA was not replaced")
+        # Same truncated output with curl failing: must fail closed and drop it.
+        d = os.path.join(work, "legacy-truncated-fasta-fail")
+        os.makedirs(os.path.join(d, "resources"))
+        with open(os.path.join(d, "resources", "genome.fasta"), "wb") as fh:
+            fh.write(b">chrA\nACGTAC")
+        rc, _, _ = run_shell(genome_shell, d, stubdir, {"STUB_CURL_FAIL": "1"})
+        check(rc != 0, "get_genome accepted legacy truncated output on curl failure")
+        check(
+            not os.path.exists(os.path.join(d, "resources", "genome.fasta")),
+            "get_genome kept legacy truncated output after failed redownload",
+        )
+
+        # 10. legacy fake/truncated existing GTF (comment-only whitespace
+        # record) is rejected and redownloaded.
+        d = os.path.join(work, "legacy-fake-gtf")
+        os.makedirs(os.path.join(d, "resources"))
+        with open(os.path.join(d, "resources", "genome.gtf"), "wb") as fh:
+            fh.write(b"# one two three four five six seven eight nine\n")
+        valid_gtf = b'chr1\tsynth\tgene\t1\t10\t.\t+\t.\tgene_id "g1";\n'
+        payload = os.path.join(d, "good.gtf.gz")
+        write_gz(payload, valid_gtf)
+        curl_log = os.path.join(d, "curl.log")
+        rc, _, err = run_shell(
+            ann_shell,
+            d,
+            stubdir,
+            {
+                "STUB_CURL_PAYLOAD": payload,
+                "STUB_CURL_FAIL": "0",
+                "STUB_CURL_LOG": curl_log,
+            },
+        )
+        check(rc == 0, "get_annotation did not redownload legacy fake GTF: " + err)
+        check(os.path.exists(curl_log), "get_annotation skipped legacy fake GTF")
+        with open(os.path.join(d, "resources", "genome.gtf"), "rb") as fh:
+            check(fh.read() == valid_gtf, "legacy GTF was not replaced")
+        # Same fake GTF with curl failing: fail closed and drop it.
+        d = os.path.join(work, "legacy-fake-gtf-fail")
+        os.makedirs(os.path.join(d, "resources"))
+        with open(os.path.join(d, "resources", "genome.gtf"), "wb") as fh:
+            fh.write(b"# one two three four five six seven eight nine\n")
+        rc, _, _ = run_shell(ann_shell, d, stubdir, {"STUB_CURL_FAIL": "1"})
+        check(rc != 0, "get_annotation accepted legacy fake GTF on curl failure")
+        check(
+            not os.path.exists(os.path.join(d, "resources", "genome.gtf")),
+            "get_annotation kept legacy fake GTF after failed redownload",
+        )
+
+        # 10b. curl 8.x silent 416 on an annotation .part also restarts.
+        d = os.path.join(work, "gtf-silent416")
+        os.makedirs(os.path.join(d, "resources"))
+        with open(os.path.join(d, "resources", "genome.gtf.part"), "wb") as fh:
+            fh.write(b"stale-gtf-part")
+        payload = os.path.join(d, "good.gtf.gz")
+        write_gz(payload, valid_gtf)
+        curl_log = os.path.join(d, "curl.log")
+        rc, _, err = run_shell(
+            ann_shell,
+            d,
+            stubdir,
+            {
+                "STUB_CURL_PAYLOAD": payload,
+                "STUB_CURL_FAIL": "0",
+                "STUB_CURL_416_SILENT_ONCE": "1",
+                "STUB_CURL_SILENT_MARKER": os.path.join(d, "seen-silent416"),
+                "STUB_CURL_LOG": curl_log,
+            },
+        )
+        check(rc == 0, "get_annotation did not recover from silent 416: " + err)
+        with open(os.path.join(d, "resources", "genome.gtf"), "rb") as fh:
+            check(fh.read() == valid_gtf, "annotation silent-416 content mismatch")
+        check(
+            len(read_text(curl_log).splitlines()) == 2,
+            "get_annotation did not restart once after silent 416",
+        )
+
+        # 11. local override: invalid override must not destroy a good output;
+        # valid override installs atomically.
+        d = os.path.join(work, "override-fasta")
+        os.makedirs(os.path.join(d, "resources"))
+        good_out = os.path.join(d, "resources", "genome.fasta")
+        with open(good_out, "wb") as fh:
+            fh.write(b">chrA\nGOOD\n")
+        with open(os.path.join(d, "override.fa"), "wb") as fh:
+            fh.write(b">chrA\nnot valid sequence with spaces\n")
+        rc, _, _ = run_shell(genome_override, d, stubdir)
+        check(rc != 0, "get_genome accepted an invalid local FASTA override")
+        with open(good_out, "rb") as fh:
+            check(fh.read() == b">chrA\nGOOD\n", "bad override destroyed good genome output")
+        assert_no_match(
+            os.path.join(d, "resources"), "genome.fasta.tmp", "bad override left temp file"
+        )
+        with open(os.path.join(d, "override.fa"), "wb") as fh:
+            fh.write(b">chrA\nNEWGOOD\n")
+        rc, _, err = run_shell(genome_override, d, stubdir)
+        check(rc == 0, "get_genome failed on valid local override: " + err)
+        with open(good_out, "rb") as fh:
+            check(fh.read() == b">chrA\nNEWGOOD\n", "valid local override not installed")
+
+        d = os.path.join(work, "override-gtf")
+        os.makedirs(os.path.join(d, "resources"))
+        good_gtf = os.path.join(d, "resources", "genome.gtf")
+        with open(good_gtf, "wb") as fh:
+            fh.write(valid_gtf)
+        with open(os.path.join(d, "override.gtf"), "wb") as fh:
+            fh.write(b"chr1\tgene\t1\t10\t.\t+\t.\tgene_id g1\n")
+        rc, _, _ = run_shell(ann_override, d, stubdir)
+        check(rc != 0, "get_annotation accepted an invalid local GTF override")
+        with open(good_gtf, "rb") as fh:
+            check(fh.read() == valid_gtf, "bad override destroyed good GTF output")
+        assert_no_match(
+            os.path.join(d, "resources"), "genome.gtf.tmp", "bad GTF override left temp file"
+        )
+
+        # 11b. the committed synthetic reference passes the structural
+        # validators used on local overrides (tiny end-to-end kit).
+        ref_dir = os.path.join(ROOT, "test", "fixtures", "reference")
+        d = os.path.join(work, "fixture-override-fasta")
+        os.makedirs(d)
+        ref_fa = os.path.join(ref_dir, "genome.fa")
+        with open(ref_fa, "rb") as src, open(os.path.join(d, "override.fa"), "wb") as dst:
+            dst.write(src.read())
+        rc, _, err = run_shell(genome_override, d, stubdir)
+        check(rc == 0, "valid_fasta rejected committed reference genome: " + err)
+        d = os.path.join(work, "fixture-override-gtf")
+        os.makedirs(d)
+        ref_gtf = os.path.join(ref_dir, "genes.gtf")
+        with open(ref_gtf, "rb") as src, open(os.path.join(d, "override.gtf"), "wb") as dst:
+            dst.write(src.read())
+        rc, _, err = run_shell(ann_override, d, stubdir)
+        check(rc == 0, "valid_gtf rejected committed reference GTF: " + err)
+
+        # 12. GTF sanity: valid gzip but not a GTF must be rejected.
         d = os.path.join(work, "bad-gtf")
         os.makedirs(d)
         payload = os.path.join(d, "bad.gtf.gz")
@@ -677,6 +1010,88 @@ def check_get_sra_fail_closed(src_rules, stubdir):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def check_star_index(shells, stubdir):
+    shell = shells["star_index"]
+    work = tempfile.mkdtemp(prefix="oxo-idx-")
+    try:
+        def make_old(d):
+            idx = os.path.join(d, "resources", "star_genome")
+            os.makedirs(idx)
+            with open(os.path.join(idx, "genomeParameters.txt"), "w", encoding="utf-8") as fh:
+                fh.write("old sentinel\n")
+            with open(os.path.join(idx, "SA"), "w", encoding="utf-8") as fh:
+                fh.write("old index\n")
+
+        def check_old_intact(d, label):
+            idx = os.path.join(d, "resources", "star_genome")
+            sentinel = read_text(os.path.join(idx, "genomeParameters.txt"))
+            sa = read_text(os.path.join(idx, "SA"))
+            check(sentinel == "old sentinel\n", label + ": sentinel changed")
+            check(sa == "old index\n", label + ": old index files changed")
+
+        def check_no_swap_leftovers(d, label):
+            res = os.path.join(d, "resources")
+            for name in os.listdir(res):
+                check(not name.startswith("star_genome."), label + ": left " + name)
+            assert_no_match(os.path.join(d, "work"), "star_index.", label + ": left scratch")
+
+        # STAR genomeGenerate failure: old validated index is preserved and
+        # partial staged files are cleaned.
+        d = os.path.join(work, "fail")
+        make_old(d)
+        rc, _, _ = run_shell(
+            shell, d, stubdir, {"STUB_STAR_GENOME_FAIL": "1"}
+        )
+        check(rc != 0, "star_index succeeded although STAR genomeGenerate failed")
+        check_old_intact(d, "star_index failure")
+        check_no_swap_leftovers(d, "star_index failure")
+
+        # STAR exits 0 but writes no genomeParameters.txt sentinel: fail
+        # closed and keep the old validated index.
+        d = os.path.join(work, "no-sentinel")
+        make_old(d)
+        rc, _, _ = run_shell(
+            shell, d, stubdir, {"STUB_STAR_GENOME_NOSENTINEL": "1"}
+        )
+        check(rc != 0, "star_index accepted a staged index with no sentinel")
+        check_old_intact(d, "star_index missing sentinel")
+        check_no_swap_leftovers(d, "star_index missing sentinel")
+
+        # mktemp failure before anything runs: existing sentinel/index intact.
+        d = os.path.join(work, "mktemp-fail")
+        make_old(d)
+        failbin = os.path.join(d, "failbin")
+        os.makedirs(failbin)
+        mpath = os.path.join(failbin, "mktemp")
+        with open(mpath, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 1\n")
+        os.chmod(mpath, 0o755)
+        rc, _, _ = run_shell(shell, d, stubdir, extra_path=failbin)
+        check(rc != 0, "star_index succeeded although mktemp failed")
+        check_old_intact(d, "star_index mktemp failure")
+
+        # Success: staged validated index replaces the old directory cleanly.
+        d = os.path.join(work, "ok")
+        make_old(d)
+        rc, _, err = run_shell(
+            shell, d, stubdir, {"STUB_STAR_GENOME_FAIL": "0"}
+        )
+        check(rc == 0, "star_index failed on stub STAR genomeGenerate success: " + err)
+        idx = os.path.join(d, "resources", "star_genome")
+        check(
+            read_text(os.path.join(idx, "genomeParameters.txt"))
+            == "genomeParameters version 2.7.11b\n",
+            "star_index did not install staged genomeParameters.txt",
+        )
+        check(
+            read_text(os.path.join(idx, "SA")) == "indexed\n",
+            "star_index did not install staged index data",
+        )
+        check_no_swap_leftovers(d, "star_index success")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main(argv):
     if len(argv) != 2:
         fail("usage: offline_checks.py <debug-output-file>")
@@ -687,8 +1102,9 @@ def main(argv):
     src_rules, _ = parse_source_rules()
     stubdir = make_stubs()
     try:
-        check_download_fail_closed(shells, stubdir)
+        check_download_fail_closed(shells, src_rules, stubdir)
         check_star_fail_closed(shells, stubdir)
+        check_star_index(shells, stubdir)
         check_get_sra_fail_closed(src_rules, stubdir)
     finally:
         shutil.rmtree(stubdir, ignore_errors=True)
