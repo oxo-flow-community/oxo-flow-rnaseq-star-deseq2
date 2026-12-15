@@ -3,9 +3,11 @@
 
 Port of count-matrix.py from snakemake-workflows/rna-seq-star-deseq2
 (v3.1.1). Reads each tab, picks the column for the unit's strandedness
-(none -> 1, yes -> 2, reverse -> 3), names columns by sample, collapses
-technical replicates (units of the same sample) by summation, and writes
-results/counts/all.tsv.
+using 0-based pandas column indices in STAR's ReadsPerGene.out.tab
+(none -> 1 = STAR file column 2 unstranded; yes -> 2 = STAR file column 3
+read-1 strand; reverse -> 3 = STAR file column 4 read-2 strand), names
+columns by sample, collapses technical replicates (units of the same
+sample) by summation, and writes results/counts/all.tsv.
 
 Usage: count-matrix.py <units.tsv> <output.tsv> <tab...> <log>
 """
