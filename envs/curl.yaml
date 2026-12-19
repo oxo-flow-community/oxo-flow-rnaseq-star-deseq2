@@ -1,0 +1,6 @@
+name: curl
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - curl =8.14.1

@@ -27,9 +27,18 @@
 #   defaults (equal the upstream defaults).
 # - Nested upstream config (diffexp.*, ref.*, trimming.activate, pca.*) is
 #   flattened to flat [config] keys; see README fidelity table.
-# - get_genome follows the upstream ensembl-sequence wrapper: probe the
-#   primary assembly URL, fall back to toplevel. Only the HTTPS protocol
-#   branch is ported (upstream also tries FTP).
+# - pca is a scatter rule over config.pca_variables (engine >= 0.17
+#   substitutes {variable} in script fields); default instances are
+#   pca_treatment_1, pca_treatment_2 and pca_jointly_handled.
+# - get_genome/get_annotation follow the upstream ensembl wrappers: the
+#   Ensembl HTTPS URLs are derived from ref_species/ref_release/ref_build
+#   (genome: /pub/release-<R>/fasta/<species>/dna/<Species>.<build>.dna.
+#   primary_assembly.fa.gz with a toplevel fallback; annotation: /pub/
+#   release-<R>/gtf/<species>/<Species>.<build>.<R>.gtf.gz, both over
+#   HTTPS on ftp.ensembl.org). Upstream GRCh37 special case is preserved:
+#   build GRCh37 uses the Ensembl GRCh37 archive (/pub/grch37/release-<R>/)
+#   and annotation release 87 when the requested release is > 87. Only the
+#   HTTPS protocol branch is ported (upstream also probes FTP).
 #
 # Ported since 2026-08-26: get_sra (SRA branch), fastp_se (single-end
 # branch, gated on single_end), bwa_index and genome_faidx (gated on
@@ -87,20 +96,40 @@ author = "oxo-flow-community"
 metadata_file = "config/units.tsv"
 
 [config]
-# Sample sheet (TSV: sample_name, condition, ...) and unit sheet
+# Sample sheet (TSV: sample_name, condition, ...; required columns:
+# sample_name plus every diffexp variable and batch effect) and unit sheet
 # (TSV: sample_name, unit_name, fq1, fq2, sra, fastp_adapters, fastp_extra,
 # strandedness). Upstream: config["samples"] / config["units"]. The unit
 # sheet's first column is the composite unit key (<sample>-<unit>, the
 # {sample} wildcard) and doubles as the [workflow] metadata_file table
 # above; scripts/count-matrix.py reads the sample/unit/strandedness columns.
+# samples_file is a declared input of deseq2_init and is passed to
+# deseq2-init.R (so overriding it changes the DESeq2 design/samples and
+# invalidates the rule); deseq2-init.R validates its existence, columns,
+# sample coverage, base levels and unique sample names before running.
+# Note: overriding units_file does not rewrite [workflow] metadata_file or
+# the [[sample_groups]] list — keep those in sync when changing the unit sheet.
 samples_file = "config/samples.tsv"
 units_file = "config/units.tsv"
 # Directory holding <unit-key>_R1.fastq.gz / _R2.fastq.gz per config/units.tsv.
 # The repo default ships the tiny test fixtures; point this at your data
 # (e.g. "raw").
 raw_dir = "test/fixtures/raw"
-# Reference (upstream: ref.species / ref.release / ref.build). The download
-# URLs below are the Ensembl URLs the wrappers resolve for these values.
+# Reference (upstream: ref.species / ref.release / ref.build). The
+# get_genome/get_annotation shells derive the three Ensembl HTTPS URLs from
+# these keys (species must be the lowercase Ensembl name like homo_sapiens,
+# release numeric like 114, build the assembly like GRCh38; the file-name
+# species prefix `Homo_sapiens` is capitalised in the shell). Defaults
+# render byte-identical to Ensembl release-114 GRCh38:
+#   https://ftp.ensembl.org/pub/release-114/fasta/homo_sapiens/dna/
+#     Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz  (plus toplevel fallback)
+#   https://ftp.ensembl.org/pub/release-114/gtf/homo_sapiens/
+#     Homo_sapiens.GRCh38.114.gtf.gz
+# Build GRCh37 follows the upstream wrappers' Ensembl GRCh37 archive:
+#   https://ftp.ensembl.org/pub/grch37/release-<R>/fasta/... and
+#   .../grch37/release-87/gtf/homo_sapiens/Homo_sapiens.GRCh37.87.gtf.gz
+#   (GTF release 87 is the last GRCh37 annotation release; requested
+#   releases > 87 map to 87). Invalid values fail fast before any download.
 ref_species = "homo_sapiens"
 ref_release = "114"
 ref_build = "GRCh38"
@@ -110,9 +139,6 @@ ref_build = "GRCh38"
 # test/fixtures/reference/ with matching reads in raw-synthetic/.
 genome_fasta = ""
 annotation_gtf = ""
-genome_url = "https://ftp.ensembl.org/pub/release-114/fasta/homo_sapiens/dna/Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz"
-genome_url_toplevel = "https://ftp.ensembl.org/pub/release-114/fasta/homo_sapiens/dna/Homo_sapiens.GRCh38.dna.toplevel.fa.gz"
-annotation_url = "ftp://ftp.ensembl.org/pub/release-114/gtf/homo_sapiens/Homo_sapiens.GRCh38.114.gtf.gz"
 # Trimming (upstream: trimming.activate). With trimming off, the port's
 # star_align_raw / star_align_se_raw variants feed the raw reads to STAR,
 # mirroring the upstream rewiring (get_fq with trimming.activate = False).
@@ -146,36 +172,50 @@ sra_accessions = ""
 # runs every rule in the file, so both are gated off unless activated.
 bwa_index_activate = false
 genome_faidx_activate = false
-# PCA (upstream: pca.activate / pca.labels). pca_variables is the derived
-# upstream list (variables_of_interest + batch_effects + labels), kept
-# explicit here — keep it in sync with the diffexp keys below.
+# PCA (upstream: pca.activate / pca.labels). pca_variables drives a scatter
+# rule: one results/pca.<variable>.svg per comma-joined entry (upstream
+# derives this list from variables_of_interest + batch_effects + labels;
+# keep it in sync with the diffexp keys below).
 pca_activate = true
-pca_labels = ""
 pca_variables = "treatment_1,treatment_2,jointly_handled"
 # Differential expression (upstream: diffexp.*). Comma-joined lists mirror
 # the upstream nested tables; positions pair up (treatment_1 -> untreated,
-# treatment_2 -> untreated).
+# treatment_2 -> untreated). diffexp_model is passed to deseq2-init.R as
+# the design formula (double-quoted on the shell command line so spaces stay
+# one argument; use single quotes for any R string literals inside the
+# formula, as for contrast_exprs, and avoid shell metacharacters); empty
+# builds the upstream default ~<batch_effects> + <vof1> * <vof2>; a
+# non-empty value must be an R formula starting with `~` whose variables
+# exist in the sample sheet. It flows into the saved DESeq2 object, so
+# deseq2.R and the PCA rules consume the same design.
 diffexp_variables = "treatment_1,treatment_2"
 diffexp_base_levels = "untreated,untreated"
 diffexp_batch_effects = "jointly_handled"
 diffexp_model = ""
 # Contrasts (upstream: diffexp.contrasts). One comma-joined entry per
 # contrast: contrast id, its variable_of_interest, its level_of_interest.
-# The base level comes from diffexp_base_levels.
+# contrast_variables/contrast_levels must have one entry per `contrasts`
+# entry (matched by position to the contrast id); the base level comes
+# from diffexp_base_levels.
 contrasts = "treatment_1"
 contrast_variables = "treatment_1"
 contrast_levels = "treated"
 # String-form DESeq2 contrasts (upstream diffexp.contrasts string entries,
 # e.g. 'list(c("treatment_1_treated_vs_untreated", ...))'). Semicolon-joined
 # list parallel to `contrasts`; an empty entry = list-form for that
-# contrast. Entries are R expressions evaluated by DESeq2: use single
-# quotes for R strings (the value is double-quoted on the shell command
-# line) and no semicolons inside an entry.
+# contrast. Empty overall = every contrast is list-form; otherwise the
+# entry count must equal the `contrasts` count. Entries are R expressions
+# evaluated by DESeq2: use single quotes for R strings (the value is
+# double-quoted on the shell command line) and no semicolons inside an
+# entry.
 contrast_exprs = ""
 # STAR extra params (upstream: params.star.index / params.star.align).
 star_index_extra = ""
 star_align_extra = ""
-# biomaRt species dataset suffix (upstream get_bioc_species_name()).
+# biomaRt species dataset suffix (upstream get_bioc_species_name() derives
+# this from ref_species: homo_sapiens -> hsapiens). Kept explicit; set it
+# to match ref_species when changing the reference species (e.g.
+# mus_musculus -> mmusculus).
 biomart_species = "hsapiens"
 # Optional offline gene-symbol map (TSV, header gene_id<TAB>symbol). Empty
 # = query Ensembl biomaRt (the upstream behaviour; needs network access).
@@ -203,7 +243,7 @@ samples = ["A-lane1", "A-lane2", "B-lane1", "C-lane1", "D-lane1", "E-lane1", "F-
 
 [[rules]]
 name = "get_genome"
-description = "Download the Ensembl reference genome FASTA (upstream get_genome, ensembl-sequence wrapper: primary assembly with toplevel fallback)"
+description = "Download the Ensembl reference genome FASTA (upstream get_genome, ensembl-sequence wrapper: primary assembly with toplevel fallback; URLs derived from ref_species/ref_release/ref_build)"
 input = ["{config.genome_fasta}"]
 output = ["resources/genome.fasta"]
 # Download branch is a resumable retry loop, not a bare `curl | gzip`:
@@ -218,10 +258,17 @@ output = ["resources/genome.fasta"]
 # record has a header line and non-empty sequence) in a temp file and only
 # then moved into place. A valid local override is validated before an
 # atomic temp+mv copy so a bad override cannot destroy a good output. A
-# structurally valid output is kept on reruns (--rerun), and an
-# already-complete .part is accepted without a ranged request. curl 7.x
-# reports HTTP 416 on a resumed complete/oversized .part as a nonzero exit
-# with "416" on stderr, while curl 8.x returns success without touching the
+# structurally valid output is kept on reruns (--rerun) only when its
+# recorded source marker (logs/get-genome.source) is present AND matches the
+# current URLs; a missing marker is treated as unknown provenance and
+# refetches (so baseline/pre-marker outputs are migrated, not silently
+# relabelled), and a changed ref_species/ref_release/ref_build (or a
+# local-override marker) invalidates the old output/.part. An already-complete
+# .part is accepted without a ranged request only when the marker matches the
+# current URL pair; otherwise the stale .part is discarded and refetched.
+# curl 7.x reports
+# HTTP 416 on a resumed complete/oversized .part as a nonzero exit with
+# "416" on stderr, while curl 8.x returns success without touching the
 # stale .part; both paths discard the bad .part and restart from byte 0 once.
 shell = """
 set -euo pipefail
@@ -245,6 +292,7 @@ valid_fasta() {
     ' "$f"
 }
 mkdir -p logs resources
+source_file=logs/get-genome.source
 if [ -n "{config.genome_fasta}" ]; then
     src="{config.genome_fasta}"
     if ! valid_fasta "$src"; then
@@ -255,6 +303,7 @@ if [ -n "{config.genome_fasta}" ]; then
     trap 'rm -f "$tmp"' EXIT
     cp "$src" "$tmp"
     mv -f "$tmp" resources/genome.fasta
+    printf 'local:%s\n' "$src" > "$source_file"
     trap - EXIT
 else
     {
@@ -263,15 +312,55 @@ else
         tmp="$out.tmp.$$"
         err=""
         trap 'rm -f "$tmp" "$err"' EXIT
-        if valid_fasta "$out"; then
-            echo "resources/genome.fasta already present and structurally valid; skipping download"
+        species="{config.ref_species}"
+        release="{config.ref_release}"
+        build="{config.ref_build}"
+        if ! printf '%s' "$species" | grep -Eq '^[a-z][a-z0-9_]*$'; then
+            echo "ERROR: invalid ref_species '$species': expected lowercase Ensembl species name (e.g. homo_sapiens)" >&2
+            exit 1
+        fi
+        if ! printf '%s' "$release" | grep -Eq '^[0-9]+$'; then
+            echo "ERROR: invalid ref_release '$release': expected numeric Ensembl release (e.g. 114)" >&2
+            exit 1
+        fi
+        if ! printf '%s' "$build" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+            echo "ERROR: invalid ref_build '$build': expected Ensembl assembly name (e.g. GRCh38)" >&2
+            exit 1
+        fi
+        species_cap="$(printf '%s' "$species" | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')"
+        # Upstream ensembl-sequence wrapper special case: GRCh37 lives in the
+        # Ensembl GRCh37 archive (/pub/grch37/release-<R>/...).
+        if [ "$build" = "GRCh37" ]; then
+            base_url="https://ftp.ensembl.org/pub/grch37/release-${release}"
         else
+            base_url="https://ftp.ensembl.org/pub/release-${release}"
+        fi
+        primary_url="${base_url}/fasta/${species}/dna/${species_cap}.${build}.dna.primary_assembly.fa.gz"
+        toplevel_url="${base_url}/fasta/${species}/dna/${species_cap}.${build}.dna.toplevel.fa.gz"
+        prev_url=""
+        if [ -f "$source_file" ]; then prev_url="$(cat "$source_file")"; fi
+        source_matches=0
+        if [ -n "$prev_url" ] && { [ "$prev_url" = "$primary_url" ] || [ "$prev_url" = "$toplevel_url" ]; }; then source_matches=1; fi
+        if valid_fasta "$out" && [ "$source_matches" -eq 1 ]; then
+            echo "resources/genome.fasta already present and structurally valid; source matches $prev_url; skipping download"
+        else
+            if [ -n "$prev_url" ] && [ "$source_matches" -eq 0 ]; then
+                echo "reference source changed since the existing output was downloaded; refetching" >&2
+                rm -f "$out" "$part"
+            elif [ -z "$prev_url" ] && { [ -e "$out" ] || [ -e "$part" ]; }; then
+                echo "no provenance marker ($source_file) for existing genome files; source unknown, refetching" >&2
+                rm -f "$out" "$part"
+            fi
             rm -f "$out"
-            probe=$(curl -fsIL --connect-timeout 30 --max-time 60 {config.genome_url} >/dev/null 2>&1 && echo ok || echo fail)
-            if [ "$probe" = "ok" ]; then url="{config.genome_url}"; else url="{config.genome_url_toplevel}"; fi
             if [ -f "$part" ] && gzip -t "$part" 2>/dev/null; then
                 echo "found complete gzip part file $part; validating without re-downloading"
+                url="$prev_url"
             else
+                probe=$(curl -fsIL --connect-timeout 30 --max-time 60 "$primary_url" >/dev/null 2>&1 && echo ok || echo fail)
+                if [ "$probe" = "ok" ]; then url="$primary_url"; else url="$toplevel_url"; fi
+                # Record the source before downloading so an interrupted
+                # download's .part can be resumed on the next invocation.
+                printf '%s\n' "$url" > "$source_file"
                 err=$(mktemp)
                 got=0
                 restarted=0
@@ -314,24 +403,31 @@ else
                 exit 1
             fi
             mv -f "$tmp" "$out"
+            printf '%s\n' "$url" > "$source_file"
             rm -f "$part"
         fi
     } >> logs/get-genome.log 2>&1
 fi
 """
+[rules.environment]
+conda = "envs/curl.yaml"
 
 [[rules]]
 name = "get_annotation"
-description = "Download the Ensembl reference gene annotation GTF (upstream get_annotation, ensembl-annotation wrapper)"
+description = "Download the Ensembl reference gene annotation GTF (upstream get_annotation, ensembl-annotation wrapper; HTTPS URL derived from ref_species/ref_release/ref_build)"
 # The declared input makes the checkpoint track the source file, so a
 # changed local GTF invalidates the copied resources/genome.gtf (live:
 # swapping the fixture GTF left the stale copy in place and rseqc_gtf2bed
 # crashed on the old file). Empty for the download branch — the shell's
 # if/else picks the URL path in that case. Fail-closed like get_genome:
-# strict shell, gzip -t before extraction, full structural GTF validation
-# (trailing newline, every non-comment record exactly 9 non-empty
-# tab-separated fields) on source/temp, and atomic mv into place only after
-# validation; a bad local override is rejected before touching a good output.
+# strict shell, ref_* validation, gzip -t before extraction, full
+# structural GTF validation (trailing newline, every non-comment record
+# exactly 9 non-empty tab-separated fields) on source/temp, and atomic mv
+# into place only after validation; a bad local override is rejected before
+# touching a good output. The download source is recorded in
+# logs/get-annotation.source; a changed ref_* configuration, a local-override
+# marker, or a missing provenance marker (unknown source) refetches instead
+# of reusing an existing valid output or stale .part.
 input = ["{config.annotation_gtf}"]
 output = ["resources/genome.gtf"]
 shell = """
@@ -352,6 +448,7 @@ valid_gtf() {
     ' "$f"
 }
 mkdir -p logs resources
+source_file=logs/get-annotation.source
 if [ -n "{config.annotation_gtf}" ]; then
     src="{config.annotation_gtf}"
     if ! valid_gtf "$src"; then
@@ -362,6 +459,7 @@ if [ -n "{config.annotation_gtf}" ]; then
     trap 'rm -f "$tmp"' EXIT
     cp "$src" "$tmp"
     mv -f "$tmp" resources/genome.gtf
+    printf 'local:%s\n' "$src" > "$source_file"
     trap - EXIT
 else
     {
@@ -370,20 +468,64 @@ else
         tmp="$out.tmp.$$"
         err=""
         trap 'rm -f "$tmp" "$err"' EXIT
-        if valid_gtf "$out"; then
-            echo "resources/genome.gtf already present and structurally valid; skipping download"
+        species="{config.ref_species}"
+        release="{config.ref_release}"
+        build="{config.ref_build}"
+        if ! printf '%s' "$species" | grep -Eq '^[a-z][a-z0-9_]*$'; then
+            echo "ERROR: invalid ref_species '$species': expected lowercase Ensembl species name (e.g. homo_sapiens)" >&2
+            exit 1
+        fi
+        if ! printf '%s' "$release" | grep -Eq '^[0-9]+$'; then
+            echo "ERROR: invalid ref_release '$release': expected numeric Ensembl release (e.g. 114)" >&2
+            exit 1
+        fi
+        if ! printf '%s' "$build" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+            echo "ERROR: invalid ref_build '$build': expected Ensembl assembly name (e.g. GRCh38)" >&2
+            exit 1
+        fi
+        species_cap="$(printf '%s' "$species" | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')"
+        # Upstream ensembl-annotation wrapper special case: GRCh37 uses the
+        # Ensembl GRCh37 archive and release-87 annotation for requested
+        # releases > 87 (the archive's last GTF release; no GTFs beyond 87
+        # exist under /pub/grch37/).
+        gtf_release="${release}"
+        if [ "$build" = "GRCh37" ] && [ "$release" -gt 87 ]; then
+            gtf_release=87
+        fi
+        if [ "$build" = "GRCh37" ]; then
+            base_url="https://ftp.ensembl.org/pub/grch37/release-${gtf_release}"
         else
+            base_url="https://ftp.ensembl.org/pub/release-${gtf_release}"
+        fi
+        annotation_url="${base_url}/gtf/${species}/${species_cap}.${build}.${gtf_release}.gtf.gz"
+        prev_url=""
+        if [ -f "$source_file" ]; then prev_url="$(cat "$source_file")"; fi
+        source_matches=0
+        if [ -n "$prev_url" ] && [ "$prev_url" = "$annotation_url" ]; then source_matches=1; fi
+        if valid_gtf "$out" && [ "$source_matches" -eq 1 ]; then
+            echo "resources/genome.gtf already present and structurally valid; source matches $prev_url; skipping download"
+        else
+            if [ -n "$prev_url" ] && [ "$source_matches" -eq 0 ]; then
+                echo "annotation source changed since the existing output was downloaded; refetching" >&2
+                rm -f "$out" "$part"
+            elif [ -z "$prev_url" ] && { [ -e "$out" ] || [ -e "$part" ]; }; then
+                echo "no provenance marker ($source_file) for existing annotation files; source unknown, refetching" >&2
+                rm -f "$out" "$part"
+            fi
             rm -f "$out"
             if [ -f "$part" ] && gzip -t "$part" 2>/dev/null; then
                 echo "found complete gzip part file $part; validating without re-downloading"
             else
+                # Record the source before downloading so an interrupted
+                # download's .part can be resumed on the next invocation.
+                printf '%s\n' "$annotation_url" > "$source_file"
                 err=$(mktemp)
                 got=0
                 restarted=0
                 for i in $(seq 1 40); do
                     had_part=0
                     if [ -f "$part" ]; then had_part=1; fi
-                    if curl -fL -C - --connect-timeout 30 -o "$part" "{config.annotation_url}" 2>"$err"; then
+                    if curl -fL -C - --connect-timeout 30 -o "$part" "$annotation_url" 2>"$err"; then
                         if gzip -t "$part" 2>/dev/null; then
                             got=1
                             break
@@ -410,7 +552,7 @@ else
                     sleep 5
                 done
                 rm -f "$err"
-                [ "$got" -eq 1 ] || { echo "ERROR: download failed after 40 attempts: {config.annotation_url}" >&2; exit 1; }
+                [ "$got" -eq 1 ] || { echo "ERROR: download failed after 40 attempts: $annotation_url" >&2; exit 1; }
             fi
             gzip -dc "$part" > "$tmp"
             if ! valid_gtf "$tmp"; then
@@ -419,11 +561,14 @@ else
                 exit 1
             fi
             mv -f "$tmp" "$out"
+            printf '%s\n' "$annotation_url" > "$source_file"
             rm -f "$part"
         fi
     } >> logs/get_annotation.log 2>&1
 fi
 """
+[rules.environment]
+conda = "envs/curl.yaml"
 
 [[rules]]
 name = "star_index"
@@ -445,7 +590,7 @@ scratch=$(mktemp -d work/star_index.XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
 stage="$scratch/star_genome"
 mkdir -p "$stage"
-STAR --runThreadN {threads} --runMode genomeGenerate --genomeFastaFiles {input[0]} --sjdbGTFfile {input[1]} {config.star_index_extra} --outTmpDir "$scratch/STARtmp" --genomeDir "$stage" >> logs/star_index_genome.log 2>&1
+STAR --runThreadN {threads} --runMode genomeGenerate --genomeFastaFiles "{input[0]}" --sjdbGTFfile "{input[1]}" {config.star_index_extra} --outTmpDir "$scratch/STARtmp" --genomeDir "$stage" >> logs/star_index_genome.log 2>&1
 if [ ! -s "$stage/genomeParameters.txt" ]; then
     echo "ERROR: STAR genomeGenerate produced no genomeParameters.txt sentinel" >&2
     exit 1
@@ -456,7 +601,11 @@ rm -rf "$new" "$old"
 mv "$stage" "$new"
 if [ -e resources/star_genome ]; then mv resources/star_genome "$old"; fi
 if ! mv "$new" resources/star_genome; then
-    if [ -e "$old" ] && [ ! -e resources/star_genome ]; then mv "$old" resources/star_genome || true; fi
+    if [ -e "$old" ] && [ ! -e resources/star_genome ]; then
+        if ! mv "$old" resources/star_genome; then
+            echo "ERROR: failed to restore previous STAR index from $old" >&2
+        fi
+    fi
     echo "ERROR: failed to install staged STAR index" >&2
     exit 1
 fi
@@ -480,12 +629,31 @@ output = [
     "resources/genome.fasta.sa",
 ]
 shell = """
-mkdir -p logs
-size=$(wc -c < resources/genome.fasta)
+set -euo pipefail
+mkdir -p logs work resources
+scratch=$(mktemp -d work/bwa_index.XXXXXX)
+trap 'rm -rf "$scratch"' EXIT
+size=$(wc -c < "{input[0]}" | tr -d '[:space:]')
+if ! printf '%s' "$size" | grep -Eq '^[0-9]+$'; then
+    echo "ERROR: could not determine size of {input[0]}" >&2
+    exit 1
+fi
 bs=$((size / 1048576 / 10))
 if [ "$bs" -lt 10 ]; then bs=10; fi
 if [ "$bs" -gt 51200 ]; then bs=51200; fi
-(bwa index -b "$bs"M -p resources/genome.fasta resources/genome.fasta) >> logs/bwa_index.log 2>&1
+if ! (bwa index -b "${bs}M" -p "$scratch/genome.fasta" "{input[0]}") >> logs/bwa_index.log 2>&1; then
+    echo "ERROR: bwa index failed" >&2
+    exit 1
+fi
+for ext in amb ann bwt pac sa; do
+    if [ ! -s "$scratch/genome.fasta.$ext" ]; then
+        echo "ERROR: bwa index produced no non-empty genome.fasta.$ext" >&2
+        exit 1
+    fi
+done
+for ext in amb ann bwt pac sa; do
+    mv -f "$scratch/genome.fasta.$ext" "resources/genome.fasta.$ext"
+done
 """
 [rules.environment]
 conda = "envs/bwa.yaml"
@@ -497,8 +665,24 @@ when = "config.genome_faidx_activate"
 input = ["resources/genome.fasta"]
 output = ["resources/genome.fasta.fai"]
 shell = """
-mkdir -p logs
-(samtools faidx {input[0]}) >> logs/genome-faidx.log 2>&1
+set -euo pipefail
+mkdir -p logs resources
+out="resources/genome.fasta.fai"
+tmp="${out}.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+rm -f "$out"
+if ! (samtools faidx -o "$tmp" "{input[0]}") >> logs/genome-faidx.log 2>&1; then
+    rm -f "$tmp"
+    echo "ERROR: samtools faidx failed" >&2
+    exit 1
+fi
+if [ ! -s "$tmp" ] || ! awk -F '\\t' 'NF != 5 || $1 == "" || $2 !~ /^[0-9]+$/ { exit 1 } END { if (NR == 0) exit 1 }' "$tmp"; then
+    rm -f "$tmp"
+    echo "ERROR: samtools faidx produced no valid 5-column FAI index" >&2
+    exit 1
+fi
+mv -f "$tmp" "$out"
+trap - EXIT
 """
 [rules.environment]
 conda = "envs/samtools.yaml"
@@ -519,8 +703,8 @@ tmp=$(mktemp -d)
 o1="{output[0]}.tmp.$$"
 o2="{output[1]}.tmp.$$"
 trap 'rm -rf "$tmp" "$o1" "$o2"' EXIT
-rm -f {output[0]} {output[1]}
-(fasterq-dump --temp "$tmp" --threads {threads} -x --outdir "$tmp" {meta.sra}) >> logs/get-sra/{sample}.log 2>&1
+rm -f "{output[0]}" "{output[1]}"
+(fasterq-dump --temp "$tmp" --threads {threads} -x --outdir "$tmp" "{meta.sra}") >> "logs/get-sra/{sample}.log" 2>&1
 if [ ! -s "$tmp/{meta.sra}_1.fastq" ] || [ "$(head -c 1 "$tmp/{meta.sra}_1.fastq")" != "@" ]; then
     echo "ERROR: fasterq-dump produced no valid {meta.sra}_1.fastq" >&2
     exit 1
@@ -531,8 +715,8 @@ if [ ! -s "$tmp/{meta.sra}_2.fastq" ] || [ "$(head -c 1 "$tmp/{meta.sra}_2.fastq
 fi
 gzip -c "$tmp/{meta.sra}_1.fastq" > "$o1"
 gzip -c "$tmp/{meta.sra}_2.fastq" > "$o2"
-mv -f "$o1" {output[0]}
-mv -f "$o2" {output[1]}
+mv -f "$o1" "{output[0]}"
+mv -f "$o2" "{output[1]}"
 """
 [rules.environment]
 conda = "envs/sratools.yaml"
@@ -563,7 +747,42 @@ adapters="{meta.fastp_adapters}"
 case "$adapters" in ''|*'{meta'.*) adapters="{config.fastp_adapters}" ;; esac
 extra="{meta.fastp_extra}"
 case "$extra" in ''|*'{meta'.*) extra="{config.fastp_extra}" ;; esac
-(fastp --thread {threads} $extra $adapters --in1 {input[0]} --in2 {input[1]} --out1 {output[0]} --out2 {output[1]} --unpaired1 {output[2]} --unpaired2 {output[3]} --failed_out {output[4]} --json {output[6]} --html {output[5]}) >> logs/trimmed/{sample}.log 2>&1
+rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"
+if ! (fastp --thread {threads} $extra $adapters --in1 "{input[0]}" --in2 "{input[1]}" --out1 "{output[0]}" --out2 "{output[1]}" --unpaired1 "{output[2]}" --unpaired2 "{output[3]}" --failed_out "{output[4]}" --json "{output[6]}" --html "{output[5]}") >> "logs/trimmed/{sample}.log" 2>&1; then
+    rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"
+    echo "ERROR: fastp failed for {sample}" >&2
+    exit 1
+fi
+# Primary trimmed reads (R1/R2) must exist, be non-empty and gzip-valid.
+for f in "{output[0]}" "{output[1]}"; do
+    if [ ! -s "$f" ] || ! gzip -t "$f" 2>/dev/null; then
+        rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"
+        echo "ERROR: fastp primary trimmed output missing or not valid gzip for {sample}: $f" >&2
+        exit 1
+    fi
+done
+# fastp 1.0.1 opens --unpaired1/--unpaired2/--failed_out even when there are
+# no such reads, leaving 0-byte files (not gzip streams). Accept exactly
+# 0-byte optional outputs; non-empty ones must still be valid gzip.
+for f in "{output[2]}" "{output[3]}" "{output[4]}"; do
+    if [ ! -f "$f" ]; then
+        rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"
+        echo "ERROR: fastp optional output missing for {sample}: $f" >&2
+        exit 1
+    fi
+    if [ -s "$f" ] && ! gzip -t "$f" 2>/dev/null; then
+        rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"
+        echo "ERROR: fastp optional output is non-empty but not valid gzip for {sample}: $f" >&2
+        exit 1
+    fi
+done
+for f in "{output[5]}" "{output[6]}"; do
+    if [ ! -s "$f" ]; then
+        rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"
+        echo "ERROR: fastp report missing or empty for {sample}: $f" >&2
+        exit 1
+    fi
+done
 """
 [rules.resources]
 threads = 8
@@ -593,7 +812,37 @@ adapters="{meta.fastp_adapters}"
 case "$adapters" in ''|*'{meta'.*) adapters="{config.fastp_adapters_se}" ;; esac
 extra="{meta.fastp_extra}"
 case "$extra" in ''|*'{meta'.*) extra="{config.fastp_extra}" ;; esac
-(fastp --thread {threads} $extra $adapters --in1 {input[0]} --out1 {output[0]} --failed_out {output[1]} --json {output[3]} --html {output[2]}) >> logs/trimmed/{sample}.log 2>&1
+rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
+if ! (fastp --thread {threads} $extra $adapters --in1 "{input[0]}" --out1 "{output[0]}" --failed_out "{output[1]}" --json "{output[3]}" --html "{output[2]}") >> "logs/trimmed/{sample}.log" 2>&1; then
+    rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
+    echo "ERROR: fastp failed for {sample}" >&2
+    exit 1
+fi
+# Primary trimmed R1 must exist, be non-empty and gzip-valid.
+if [ ! -s "{output[0]}" ] || ! gzip -t "{output[0]}" 2>/dev/null; then
+    rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
+    echo "ERROR: fastp primary trimmed output missing or not valid gzip for {sample}: {output[0]}" >&2
+    exit 1
+fi
+# fastp 1.0.1 leaves --failed_out as a 0-byte file when there are no failed
+# reads; accept exactly 0-byte, validate gzip only when non-empty.
+if [ ! -f "{output[1]}" ]; then
+    rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
+    echo "ERROR: fastp optional failed output missing for {sample}: {output[1]}" >&2
+    exit 1
+fi
+if [ -s "{output[1]}" ] && ! gzip -t "{output[1]}" 2>/dev/null; then
+    rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
+    echo "ERROR: fastp optional failed output is non-empty but not valid gzip for {sample}: {output[1]}" >&2
+    exit 1
+fi
+for f in "{output[2]}" "{output[3]}"; do
+    if [ ! -s "$f" ]; then
+        rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
+        echo "ERROR: fastp report missing or empty for {sample}: $f" >&2
+        exit 1
+    fi
+done
 """
 [rules.resources]
 threads = 4
@@ -634,29 +883,29 @@ output = [
 ]
 shell = """
 set -euo pipefail
-mkdir -p logs/star work results/star/{sample}
-scratch=$(mktemp -d work/star_align_{sample}.XXXXXX)
+mkdir -p logs/star work "results/star/{sample}"
+scratch=$(mktemp -d "work/star_align_{sample}.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
-rm -f {output[0]} {output[1]} {output[2]} {output[3]} {output[4]}
+rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}"
 # stdout IS the BAM (--outStd), so the log redirect must not override
 # it (live: '> bam >> log 2>&1' sent the BAM to the log and left the
 # declared output empty; rseqc died on 'file does not contain
 # alignment data'). STAR runs in a fresh work/ scratch dir; outputs are
 # validated there and moved into results/ only after full success.
-STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn {input[2]} {input[3]} --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> logs/star/{sample}.log
+STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" "{input[3]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> "logs/star/{sample}.log"
 if [ ! -s "$scratch/Aligned.sortedByCoord.out.bam" ] || [ "$(od -An -tx1 -N2 "$scratch/Aligned.sortedByCoord.out.bam" | tr -d '[:space:]')" != "1f8b" ]; then
     echo "ERROR: STAR produced no BAM or a non-gzip/BGZF BAM for {sample}" >&2
     exit 1
 fi
-if [ ! -s "$scratch/ReadsPerGene.out.tab" ] || [ ! -s "$scratch/Log.out" ] || [ ! -f "$scratch/SJ.out.tab" ] || [ ! -s "$scratch/Log.final.out" ] || ! grep -q "Uniquely mapped reads %" "$scratch/Log.final.out"; then
+if [ ! -s "$scratch/ReadsPerGene.out.tab" ] || [ "$(head -n 1 "$scratch/ReadsPerGene.out.tab" | cut -f1)" != "N_unmapped" ] || [ ! -s "$scratch/Log.out" ] || [ ! -f "$scratch/SJ.out.tab" ] || [ ! -s "$scratch/Log.final.out" ] || ! grep -q "Uniquely mapped reads %" "$scratch/Log.final.out"; then
     echo "ERROR: STAR outputs incomplete for {sample}" >&2
     exit 1
 fi
-mv -f "$scratch/Aligned.sortedByCoord.out.bam" {output[0]}
-mv -f "$scratch/ReadsPerGene.out.tab" {output[1]}
-mv -f "$scratch/Log.out" {output[2]}
-mv -f "$scratch/SJ.out.tab" {output[3]}
-mv -f "$scratch/Log.final.out" {output[4]}
+mv -f "$scratch/Aligned.sortedByCoord.out.bam" "{output[0]}"
+mv -f "$scratch/ReadsPerGene.out.tab" "{output[1]}"
+mv -f "$scratch/Log.out" "{output[2]}"
+mv -f "$scratch/SJ.out.tab" "{output[3]}"
+mv -f "$scratch/Log.final.out" "{output[4]}"
 """
 [rules.resources]
 threads = 24
@@ -682,24 +931,24 @@ output = [
 ]
 shell = """
 set -euo pipefail
-mkdir -p logs/star work results/star/{sample}
-scratch=$(mktemp -d work/star_align_{sample}.XXXXXX)
+mkdir -p logs/star work "results/star/{sample}"
+scratch=$(mktemp -d "work/star_align_{sample}.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
-rm -f {output[0]} {output[1]} {output[2]} {output[3]} {output[4]}
-STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn {input[2]} {input[3]} --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> logs/star/{sample}.log
+rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}"
+STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" "{input[3]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> "logs/star/{sample}.log"
 if [ ! -s "$scratch/Aligned.sortedByCoord.out.bam" ] || [ "$(od -An -tx1 -N2 "$scratch/Aligned.sortedByCoord.out.bam" | tr -d '[:space:]')" != "1f8b" ]; then
     echo "ERROR: STAR produced no BAM or a non-gzip/BGZF BAM for {sample}" >&2
     exit 1
 fi
-if [ ! -s "$scratch/ReadsPerGene.out.tab" ] || [ ! -s "$scratch/Log.out" ] || [ ! -f "$scratch/SJ.out.tab" ] || [ ! -s "$scratch/Log.final.out" ] || ! grep -q "Uniquely mapped reads %" "$scratch/Log.final.out"; then
+if [ ! -s "$scratch/ReadsPerGene.out.tab" ] || [ "$(head -n 1 "$scratch/ReadsPerGene.out.tab" | cut -f1)" != "N_unmapped" ] || [ ! -s "$scratch/Log.out" ] || [ ! -f "$scratch/SJ.out.tab" ] || [ ! -s "$scratch/Log.final.out" ] || ! grep -q "Uniquely mapped reads %" "$scratch/Log.final.out"; then
     echo "ERROR: STAR outputs incomplete for {sample}" >&2
     exit 1
 fi
-mv -f "$scratch/Aligned.sortedByCoord.out.bam" {output[0]}
-mv -f "$scratch/ReadsPerGene.out.tab" {output[1]}
-mv -f "$scratch/Log.out" {output[2]}
-mv -f "$scratch/SJ.out.tab" {output[3]}
-mv -f "$scratch/Log.final.out" {output[4]}
+mv -f "$scratch/Aligned.sortedByCoord.out.bam" "{output[0]}"
+mv -f "$scratch/ReadsPerGene.out.tab" "{output[1]}"
+mv -f "$scratch/Log.out" "{output[2]}"
+mv -f "$scratch/SJ.out.tab" "{output[3]}"
+mv -f "$scratch/Log.final.out" "{output[4]}"
 """
 [rules.resources]
 threads = 24
@@ -724,24 +973,24 @@ output = [
 ]
 shell = """
 set -euo pipefail
-mkdir -p logs/star work results/star/{sample}
-scratch=$(mktemp -d work/star_align_{sample}.XXXXXX)
+mkdir -p logs/star work "results/star/{sample}"
+scratch=$(mktemp -d "work/star_align_{sample}.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
-rm -f {output[0]} {output[1]} {output[2]} {output[3]} {output[4]}
-STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn {input[2]} --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> logs/star/{sample}.log
+rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}"
+STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> "logs/star/{sample}.log"
 if [ ! -s "$scratch/Aligned.sortedByCoord.out.bam" ] || [ "$(od -An -tx1 -N2 "$scratch/Aligned.sortedByCoord.out.bam" | tr -d '[:space:]')" != "1f8b" ]; then
     echo "ERROR: STAR produced no BAM or a non-gzip/BGZF BAM for {sample}" >&2
     exit 1
 fi
-if [ ! -s "$scratch/ReadsPerGene.out.tab" ] || [ ! -s "$scratch/Log.out" ] || [ ! -f "$scratch/SJ.out.tab" ] || [ ! -s "$scratch/Log.final.out" ] || ! grep -q "Uniquely mapped reads %" "$scratch/Log.final.out"; then
+if [ ! -s "$scratch/ReadsPerGene.out.tab" ] || [ "$(head -n 1 "$scratch/ReadsPerGene.out.tab" | cut -f1)" != "N_unmapped" ] || [ ! -s "$scratch/Log.out" ] || [ ! -f "$scratch/SJ.out.tab" ] || [ ! -s "$scratch/Log.final.out" ] || ! grep -q "Uniquely mapped reads %" "$scratch/Log.final.out"; then
     echo "ERROR: STAR outputs incomplete for {sample}" >&2
     exit 1
 fi
-mv -f "$scratch/Aligned.sortedByCoord.out.bam" {output[0]}
-mv -f "$scratch/ReadsPerGene.out.tab" {output[1]}
-mv -f "$scratch/Log.out" {output[2]}
-mv -f "$scratch/SJ.out.tab" {output[3]}
-mv -f "$scratch/Log.final.out" {output[4]}
+mv -f "$scratch/Aligned.sortedByCoord.out.bam" "{output[0]}"
+mv -f "$scratch/ReadsPerGene.out.tab" "{output[1]}"
+mv -f "$scratch/Log.out" "{output[2]}"
+mv -f "$scratch/SJ.out.tab" "{output[3]}"
+mv -f "$scratch/Log.final.out" "{output[4]}"
 """
 [rules.resources]
 threads = 24
@@ -766,24 +1015,24 @@ output = [
 ]
 shell = """
 set -euo pipefail
-mkdir -p logs/star work results/star/{sample}
-scratch=$(mktemp -d work/star_align_{sample}.XXXXXX)
+mkdir -p logs/star work "results/star/{sample}"
+scratch=$(mktemp -d "work/star_align_{sample}.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
-rm -f {output[0]} {output[1]} {output[2]} {output[3]} {output[4]}
-STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn {input[2]} --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> logs/star/{sample}.log
+rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}"
+STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> "logs/star/{sample}.log"
 if [ ! -s "$scratch/Aligned.sortedByCoord.out.bam" ] || [ "$(od -An -tx1 -N2 "$scratch/Aligned.sortedByCoord.out.bam" | tr -d '[:space:]')" != "1f8b" ]; then
     echo "ERROR: STAR produced no BAM or a non-gzip/BGZF BAM for {sample}" >&2
     exit 1
 fi
-if [ ! -s "$scratch/ReadsPerGene.out.tab" ] || [ ! -s "$scratch/Log.out" ] || [ ! -f "$scratch/SJ.out.tab" ] || [ ! -s "$scratch/Log.final.out" ] || ! grep -q "Uniquely mapped reads %" "$scratch/Log.final.out"; then
+if [ ! -s "$scratch/ReadsPerGene.out.tab" ] || [ "$(head -n 1 "$scratch/ReadsPerGene.out.tab" | cut -f1)" != "N_unmapped" ] || [ ! -s "$scratch/Log.out" ] || [ ! -f "$scratch/SJ.out.tab" ] || [ ! -s "$scratch/Log.final.out" ] || ! grep -q "Uniquely mapped reads %" "$scratch/Log.final.out"; then
     echo "ERROR: STAR outputs incomplete for {sample}" >&2
     exit 1
 fi
-mv -f "$scratch/Aligned.sortedByCoord.out.bam" {output[0]}
-mv -f "$scratch/ReadsPerGene.out.tab" {output[1]}
-mv -f "$scratch/Log.out" {output[2]}
-mv -f "$scratch/SJ.out.tab" {output[3]}
-mv -f "$scratch/Log.final.out" {output[4]}
+mv -f "$scratch/Aligned.sortedByCoord.out.bam" "{output[0]}"
+mv -f "$scratch/ReadsPerGene.out.tab" "{output[1]}"
+mv -f "$scratch/Log.out" "{output[2]}"
+mv -f "$scratch/SJ.out.tab" "{output[3]}"
+mv -f "$scratch/Log.final.out" "{output[4]}"
 """
 [rules.resources]
 threads = 24
@@ -800,7 +1049,7 @@ description = "Convert the reference GTF to a BED12 transcript annotation (upstr
 input = ["resources/genome.gtf", "scripts/gtf2bed.py"]
 output = ["results/qc/rseqc/annotation.bed", "results/qc/rseqc/annotation.db"]
 temp_output = ["results/qc/rseqc/annotation.db"]
-script = "scripts/gtf2bed.py {input[0]} {output[0]} {output[1]}"
+script = "scripts/gtf2bed.py \"{input[0]}\" \"{output[0]}\" \"{output[1]}\""
 [rules.environment]
 conda = "envs/gffutils.yaml"
 
@@ -811,13 +1060,33 @@ priority = 1
 input = ["results/star/{sample}/Aligned.sortedByCoord.out.bam", "results/qc/rseqc/annotation.bed"]
 output = ["results/qc/rseqc/{sample}.junctionanno.junction.bed", "logs/rseqc/rseqc_junction_annotation/{sample}.log"]
 shell = """
+set -euo pipefail
 mkdir -p logs/rseqc/rseqc_junction_annotation
-junction_annotation.py -q 255 -i {input[0]} -r {input[1]} -o results/qc/rseqc/{sample}.junctionanno > logs/rseqc/rseqc_junction_annotation/{sample}.log 2>&1 || exit $?
+out="results/qc/rseqc/{sample}.junctionanno.junction.bed"
+log="logs/rseqc/rseqc_junction_annotation/{sample}.log"
+prefix="results/qc/rseqc/{sample}.junctionanno"
+rm -f "$out" "$log"
+rc=0
+junction_annotation.py -q 255 -i "{input[0]}" -r "{input[1]}" -o "$prefix" > "$log" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
+    rm -f "$out"
+    echo "ERROR: junction_annotation.py failed for {sample} (exit $rc)" >&2
+    exit "$rc"
+fi
 # RSeQC exits 0 but writes no .junction.bed when the BAM has zero splice
 # junctions (live: header-only BAMs with "No splice junction found.
 # total = 0" aborted the workflow on "declared outputs are missing").
-# Zero junctions is a legitimate result, so materialize the empty BED.
-[ -f results/qc/rseqc/{sample}.junctionanno.junction.bed ] || touch results/qc/rseqc/{sample}.junctionanno.junction.bed
+# Zero junctions is a legitimate result, but only when the tool's log says
+# so: an unexplained missing/empty output is a hard failure, never a touch.
+if [ ! -s "$out" ]; then
+    if grep -q 'No splice junction found' "$log"; then
+        : > "$out"
+    else
+        rm -f "$out"
+        echo "ERROR: junction_annotation.py produced no non-empty {sample}.junctionanno.junction.bed and the log has no zero-junction message" >&2
+        exit 1
+    fi
+fi
 """
 [rules.environment]
 conda = "envs/rseqc.yaml"
@@ -829,8 +1098,24 @@ priority = 1
 input = ["results/star/{sample}/Aligned.sortedByCoord.out.bam", "results/qc/rseqc/annotation.bed"]
 output = ["results/qc/rseqc/{sample}.junctionsat.junctionSaturation_plot.pdf"]
 shell = """
+set -euo pipefail
 mkdir -p logs/rseqc/rseqc_junction_saturation
-junction_saturation.py -q 255 -i {input[0]} -r {input[1]} -o results/qc/rseqc/{sample}.junctionsat > logs/rseqc/rseqc_junction_saturation/{sample}.log 2>&1
+out="results/qc/rseqc/{sample}.junctionsat.junctionSaturation_plot.pdf"
+log="logs/rseqc/rseqc_junction_saturation/{sample}.log"
+prefix="results/qc/rseqc/{sample}.junctionsat"
+rm -f "$out" "$log"
+rc=0
+junction_saturation.py -q 255 -i "{input[0]}" -r "{input[1]}" -o "$prefix" > "$log" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
+    rm -f "$out"
+    echo "ERROR: junction_saturation.py failed for {sample} (exit $rc)" >&2
+    exit "$rc"
+fi
+if [ ! -s "$out" ] || [ "$(head -c 4 "$out")" != "%PDF" ]; then
+    rm -f "$out"
+    echo "ERROR: junction_saturation.py did not produce a valid PDF for {sample}" >&2
+    exit 1
+fi
 """
 [rules.environment]
 conda = "envs/rseqc.yaml"
@@ -842,8 +1127,25 @@ priority = 1
 input = ["results/star/{sample}/Aligned.sortedByCoord.out.bam"]
 output = ["results/qc/rseqc/{sample}.stats.txt"]
 shell = """
+set -euo pipefail
 mkdir -p logs/rseqc/rseqc_stat
-bam_stat.py -i {input[0]} > {output[0]} 2> logs/rseqc/rseqc_stat/{sample}.log
+out="results/qc/rseqc/{sample}.stats.txt"
+tmp="${out}.tmp.$$"
+log="logs/rseqc/rseqc_stat/{sample}.log"
+trap 'rm -f "$tmp"' EXIT
+rm -f "$out" "$log"
+rc=0
+bam_stat.py -i "{input[0]}" > "$tmp" 2> "$log" || rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "ERROR: bam_stat.py failed for {sample} (exit $rc)" >&2
+    exit "$rc"
+fi
+if [ ! -s "$tmp" ]; then
+    echo "ERROR: bam_stat.py produced empty output for {sample}" >&2
+    exit 1
+fi
+mv -f "$tmp" "$out"
+trap - EXIT
 """
 [rules.environment]
 conda = "envs/rseqc.yaml"
@@ -855,8 +1157,25 @@ priority = 1
 input = ["results/star/{sample}/Aligned.sortedByCoord.out.bam", "results/qc/rseqc/annotation.bed"]
 output = ["results/qc/rseqc/{sample}.infer_experiment.txt"]
 shell = """
+set -euo pipefail
 mkdir -p logs/rseqc/rseqc_infer
-infer_experiment.py -r {input[1]} -i {input[0]} > {output[0]} 2> logs/rseqc/rseqc_infer/{sample}.log
+out="results/qc/rseqc/{sample}.infer_experiment.txt"
+tmp="${out}.tmp.$$"
+log="logs/rseqc/rseqc_infer/{sample}.log"
+trap 'rm -f "$tmp"' EXIT
+rm -f "$out" "$log"
+rc=0
+infer_experiment.py -r "{input[1]}" -i "{input[0]}" > "$tmp" 2> "$log" || rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "ERROR: infer_experiment.py failed for {sample} (exit $rc)" >&2
+    exit "$rc"
+fi
+if [ ! -s "$tmp" ]; then
+    echo "ERROR: infer_experiment.py produced empty output for {sample}" >&2
+    exit 1
+fi
+mv -f "$tmp" "$out"
+trap - EXIT
 """
 [rules.environment]
 conda = "envs/rseqc.yaml"
@@ -868,8 +1187,24 @@ priority = 1
 input = ["results/star/{sample}/Aligned.sortedByCoord.out.bam", "results/qc/rseqc/annotation.bed"]
 output = ["results/qc/rseqc/{sample}.inner_distance_freq.txt"]
 shell = """
+set -euo pipefail
 mkdir -p logs/rseqc/rseqc_innerdis
-inner_distance.py -r {input[1]} -i {input[0]} -o results/qc/rseqc/{sample} > logs/rseqc/rseqc_innerdis/{sample}.log 2>&1
+out="results/qc/rseqc/{sample}.inner_distance_freq.txt"
+log="logs/rseqc/rseqc_innerdis/{sample}.log"
+prefix="results/qc/rseqc/{sample}"
+rm -f "$out" "$log"
+rc=0
+inner_distance.py -r "{input[1]}" -i "{input[0]}" -o "$prefix" > "$log" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
+    rm -f "$out"
+    echo "ERROR: inner_distance.py failed for {sample} (exit $rc)" >&2
+    exit "$rc"
+fi
+if [ ! -s "$out" ]; then
+    rm -f "$out"
+    echo "ERROR: inner_distance.py produced empty output for {sample}" >&2
+    exit 1
+fi
 """
 [rules.environment]
 conda = "envs/rseqc.yaml"
@@ -881,8 +1216,25 @@ priority = 1
 input = ["results/star/{sample}/Aligned.sortedByCoord.out.bam", "results/qc/rseqc/annotation.bed"]
 output = ["results/qc/rseqc/{sample}.readdistribution.txt"]
 shell = """
+set -euo pipefail
 mkdir -p logs/rseqc/rseqc_readdis
-read_distribution.py -r {input[1]} -i {input[0]} > {output[0]} 2> logs/rseqc/rseqc_readdis/{sample}.log
+out="results/qc/rseqc/{sample}.readdistribution.txt"
+tmp="${out}.tmp.$$"
+log="logs/rseqc/rseqc_readdis/{sample}.log"
+trap 'rm -f "$tmp"' EXIT
+rm -f "$out" "$log"
+rc=0
+read_distribution.py -r "{input[1]}" -i "{input[0]}" > "$tmp" 2> "$log" || rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "ERROR: read_distribution.py failed for {sample} (exit $rc)" >&2
+    exit "$rc"
+fi
+if [ ! -s "$tmp" ]; then
+    echo "ERROR: read_distribution.py produced empty output for {sample}" >&2
+    exit 1
+fi
+mv -f "$tmp" "$out"
+trap - EXIT
 """
 [rules.environment]
 conda = "envs/rseqc.yaml"
@@ -894,8 +1246,24 @@ priority = 1
 input = ["results/star/{sample}/Aligned.sortedByCoord.out.bam"]
 output = ["results/qc/rseqc/{sample}.readdup.DupRate_plot.pdf"]
 shell = """
+set -euo pipefail
 mkdir -p logs/rseqc/rseqc_readdup
-read_duplication.py -i {input[0]} -o results/qc/rseqc/{sample}.readdup > logs/rseqc/rseqc_readdup/{sample}.log 2>&1
+out="results/qc/rseqc/{sample}.readdup.DupRate_plot.pdf"
+log="logs/rseqc/rseqc_readdup/{sample}.log"
+prefix="results/qc/rseqc/{sample}.readdup"
+rm -f "$out" "$log"
+rc=0
+read_duplication.py -i "{input[0]}" -o "$prefix" > "$log" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
+    rm -f "$out"
+    echo "ERROR: read_duplication.py failed for {sample} (exit $rc)" >&2
+    exit "$rc"
+fi
+if [ ! -s "$out" ] || [ "$(head -c 4 "$out")" != "%PDF" ]; then
+    rm -f "$out"
+    echo "ERROR: read_duplication.py did not produce a valid PDF for {sample}" >&2
+    exit 1
+fi
 """
 [rules.environment]
 conda = "envs/rseqc.yaml"
@@ -907,8 +1275,24 @@ priority = 1
 input = ["results/star/{sample}/Aligned.sortedByCoord.out.bam"]
 output = ["results/qc/rseqc/{sample}.readgc.GC_plot.pdf"]
 shell = """
+set -euo pipefail
 mkdir -p logs/rseqc/rseqc_readgc
-read_GC.py -i {input[0]} -o results/qc/rseqc/{sample}.readgc > logs/rseqc/rseqc_readgc/{sample}.log 2>&1
+out="results/qc/rseqc/{sample}.readgc.GC_plot.pdf"
+log="logs/rseqc/rseqc_readgc/{sample}.log"
+prefix="results/qc/rseqc/{sample}.readgc"
+rm -f "$out" "$log"
+rc=0
+read_GC.py -i "{input[0]}" -o "$prefix" > "$log" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
+    rm -f "$out"
+    echo "ERROR: read_GC.py failed for {sample} (exit $rc)" >&2
+    exit "$rc"
+fi
+if [ ! -s "$out" ] || [ "$(head -c 4 "$out")" != "%PDF" ]; then
+    rm -f "$out"
+    echo "ERROR: read_GC.py did not produce a valid PDF for {sample}" >&2
+    exit 1
+fi
 """
 [rules.environment]
 conda = "envs/rseqc.yaml"
@@ -932,8 +1316,25 @@ output = ["results/qc/multiqc_report.html"]
 shell = """
 set -euo pipefail
 mkdir -p logs
+out="results/qc/multiqc_report.html"
+# {input} is the engine's space-separated multi-input list (a multi-value
+# placeholder cannot be double-quoted as one word); dirs is an intentional
+# word-split unique list passed to multiqc. Single-valued placeholders are
+# quoted throughout; sample/unit keys are validated upstream.
 dirs=$(for f in {input}; do dirname "$f"; done | sort -u)
-multiqc --no-data-dir --outdir results/qc --filename multiqc_report $dirs >> logs/multiqc.log 2>&1
+rm -f "$out"
+rc=0
+multiqc --no-data-dir --outdir results/qc --filename multiqc_report $dirs >> logs/multiqc.log 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
+    rm -f "$out"
+    echo "ERROR: multiqc failed (exit $rc)" >&2
+    exit "$rc"
+fi
+if [ ! -s "$out" ] || ! grep -qi '<html' "$out"; then
+    rm -f "$out"
+    echo "ERROR: multiqc produced no valid HTML report" >&2
+    exit 1
+fi
 """
 [rules.environment]
 conda = "envs/multiqc.yaml"
@@ -945,11 +1346,15 @@ conda = "envs/multiqc.yaml"
 [[rules]]
 name = "count_matrix"
 description = "Build the gene count matrix from STAR ReadsPerGene.out.tab, collapsing technical replicates (upstream count_matrix, count-matrix.py)"
+# {input} is the engine's space-separated multi-input list; a multi-value
+# placeholder cannot be double-quoted as one argument. All single-valued
+# path/config placeholders in this rule's script are quoted; count-matrix.py
+# receives the tab paths as positional arguments.
 expand_inputs = [
     { pattern = "results/star/{sample}/ReadsPerGene.out.tab", variables = { sample = "config.samples_list" } },
 ]
 output = ["results/counts/all.tsv"]
-script = "scripts/count-matrix.py {config.units_file} {output[0]} {input} logs/count-matrix.log"
+script = "scripts/count-matrix.py \"{config.units_file}\" \"{output[0]}\" {input} \"logs/count-matrix.log\""
 [rules.environment]
 conda = "envs/pandas.yaml"
 
@@ -958,7 +1363,7 @@ name = "gene_2_symbol_counts"
 description = "Annotate gene symbols via Ensembl biomaRt or the offline config.gene_symbol_map for the count matrix (upstream gene_2_symbol on results/counts/all.tsv)"
 input = ["results/counts/all.tsv"]
 output = ["results/counts/all.symbol.tsv"]
-script = "scripts/gene2symbol.R {input[0]} {output[0]} {config.biomart_species} logs/gene2symbol/all.log \"{config.gene_symbol_map}\""
+script = "scripts/gene2symbol.R \"{input[0]}\" \"{output[0]}\" \"{config.biomart_species}\" \"logs/gene2symbol/all.log\" \"{config.gene_symbol_map}\""
 [rules.environment]
 conda = "envs/biomart.yaml"
 
@@ -967,7 +1372,7 @@ name = "gene_2_symbol_normcounts"
 description = "Annotate gene symbols via Ensembl biomaRt or the offline config.gene_symbol_map for the DESeq2 normalized counts (upstream gene_2_symbol on results/deseq2/normcounts.tsv)"
 input = ["results/deseq2/normcounts.tsv"]
 output = ["results/deseq2/normcounts.symbol.tsv"]
-script = "scripts/gene2symbol.R {input[0]} {output[0]} {config.biomart_species} logs/gene2symbol/normcounts.log \"{config.gene_symbol_map}\""
+script = "scripts/gene2symbol.R \"{input[0]}\" \"{output[0]}\" \"{config.biomart_species}\" \"logs/gene2symbol/normcounts.log\" \"{config.gene_symbol_map}\""
 [rules.environment]
 conda = "envs/biomart.yaml"
 
@@ -977,7 +1382,7 @@ description = "Annotate gene symbols via Ensembl biomaRt or the offline config.g
 scatter = { variable = "contrast", values_from = "config.contrasts" }
 input = ["results/diffexp/{contrast}.diffexp.tsv"]
 output = ["results/diffexp/{contrast}.diffexp.symbol.tsv"]
-script = "scripts/gene2symbol.R {input[0]} {output[0]} {config.biomart_species} logs/gene2symbol/{contrast}.diffexp.log \"{config.gene_symbol_map}\""
+script = "scripts/gene2symbol.R \"{input[0]}\" \"{output[0]}\" \"{config.biomart_species}\" \"logs/gene2symbol/{contrast}.diffexp.log\" \"{config.gene_symbol_map}\""
 [rules.environment]
 conda = "envs/biomart.yaml"
 
@@ -987,10 +1392,10 @@ conda = "envs/biomart.yaml"
 
 [[rules]]
 name = "deseq2_init"
-description = "Build the DESeq2 dataset, run DESeq and write normalized counts (upstream deseq2_init, deseq2-init.R)"
-input = ["results/counts/all.tsv", "config/samples.tsv"]
+description = "Build the DESeq2 dataset, run DESeq and write normalized counts (upstream deseq2_init, deseq2-init.R); consumes config.samples_file and config.diffexp_model"
+input = ["results/counts/all.tsv", "{config.samples_file}"]
 output = ["results/deseq2/all.rds", "results/deseq2/normcounts.tsv"]
-script = "scripts/deseq2-init.R {input[0]} {input[1]} {output[0]} {output[1]} \"\" {config.diffexp_variables} {config.diffexp_base_levels} {config.diffexp_batch_effects} {threads} logs/deseq2/init.log"
+script = "scripts/deseq2-init.R \"{input[0]}\" \"{input[1]}\" \"{output[0]}\" \"{output[1]}\" \"{config.diffexp_model}\" \"{config.diffexp_variables}\" \"{config.diffexp_base_levels}\" \"{config.diffexp_batch_effects}\" {threads} \"logs/deseq2/init.log\""
 [rules.resources]
 threads = 1
 [rules.environment]
@@ -1003,41 +1408,20 @@ report = "Table of differential expression results per gene calculated with DESe
 scatter = { variable = "contrast", values_from = "config.contrasts" }
 input = ["results/deseq2/all.rds"]
 output = ["results/diffexp/{contrast}.diffexp.tsv", "results/diffexp/{contrast}.ma-plot.svg"]
-script = "scripts/deseq2.R {input[0]} {output[0]} {output[1]} {config.diffexp_variables} {config.diffexp_base_levels} {config.contrast_variables} {config.contrast_levels} \"{config.contrast_exprs}\" {config.contrasts} {contrast} {threads} logs/deseq2/{contrast}.diffexp.log"
+script = "scripts/deseq2.R \"{input[0]}\" \"{output[0]}\" \"{output[1]}\" \"{config.diffexp_variables}\" \"{config.diffexp_base_levels}\" \"{config.contrast_variables}\" \"{config.contrast_levels}\" \"{config.contrast_exprs}\" \"{config.contrasts}\" \"{contrast}\" {threads} \"logs/deseq2/{contrast}.diffexp.log\""
 [rules.resources]
 threads = 1
 [rules.environment]
 conda = "envs/deseq2.yaml"
 
 [[rules]]
-name = "pca_treatment_1"
-description = "PCA plot of rlog-transformed counts per variable of interest (upstream pca, plot-pca.R). One rule per pca_variables entry — the engine's scatter does not substitute {variable} inside the script field (live: plotPCA got the literal string as intgroup)."
+name = "pca"
+description = "PCA plot of rlog-transformed counts per variable (upstream pca, plot-pca.R); scatters over config.pca_variables, one results/pca.<variable>.svg per variable"
 report = "Principal component analysis over the normalized counts of all genes (upstream workflow/report/pca.rst)."
 when = "config.pca_activate"
+scatter = { variable = "variable", values_from = "config.pca_variables" }
 input = ["results/deseq2/all.rds"]
-output = ["results/pca.treatment_1.svg"]
-script = "scripts/plot-pca.R {input[0]} {output[0]} treatment_1 logs/pca.treatment_1.log"
-[rules.environment]
-conda = "envs/deseq2.yaml"
-
-[[rules]]
-name = "pca_treatment_2"
-description = "PCA plot for the treatment_2 variable (see pca_treatment_1)"
-report = "Principal component analysis over the normalized counts of all genes (upstream workflow/report/pca.rst)."
-when = "config.pca_activate"
-input = ["results/deseq2/all.rds"]
-output = ["results/pca.treatment_2.svg"]
-script = "scripts/plot-pca.R {input[0]} {output[0]} treatment_2 logs/pca.treatment_2.log"
-[rules.environment]
-conda = "envs/deseq2.yaml"
-
-[[rules]]
-name = "pca_jointly_handled"
-description = "PCA plot for the jointly_handled batch effect (see pca_treatment_1)"
-report = "Principal component analysis over the normalized counts of all genes (upstream workflow/report/pca.rst)."
-when = "config.pca_activate"
-input = ["results/deseq2/all.rds"]
-output = ["results/pca.jointly_handled.svg"]
-script = "scripts/plot-pca.R {input[0]} {output[0]} jointly_handled logs/pca.jointly_handled.log"
+output = ["results/pca.{variable}.svg"]
+script = "scripts/plot-pca.R \"{input[0]}\" \"{output[0]}\" \"{variable}\" \"logs/pca.{variable}.log\""
 [rules.environment]
 conda = "envs/deseq2.yaml"
