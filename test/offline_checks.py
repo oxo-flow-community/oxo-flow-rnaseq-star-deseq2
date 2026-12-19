@@ -343,8 +343,11 @@ for a in "$@"; do
   if [ "$prev" = "-o" ]; then out="$a"; fi
   prev="$a"
 done
-if [ -z "$out" ]; then exit 0; fi
 if [ -n "${STUB_CURL_LOG:-}" ]; then echo "curl $*" >> "$STUB_CURL_LOG"; fi
+if [ -z "$out" ]; then
+  if [ "${STUB_CURL_PROBE_FAIL:-0}" = "1" ]; then exit 22; fi
+  exit 0
+fi
 if [ "${STUB_CURL_FAIL:-0}" = "1" ]; then exit 22; fi
 if [ "${STUB_CURL_416_ONCE:-0}" = "1" ] && [ ! -f "${STUB_CURL_MARKER:-/nonexistent}" ]; then
   echo "curl: (22) The requested URL returned error: 416" >&2
@@ -461,6 +464,12 @@ def assert_no_match(directory, prefix, msg):
                 fail(msg + " (left " + name + ")")
 
 
+def download_lines(path):
+    return [
+        ln for ln in read_text(path).splitlines() if " -o " in ln
+    ]
+
+
 def render_override_shell(src_rules, rule, replacements):
     shell = src_rules[rule]["shell"]
     for key, val in replacements.items():
@@ -477,8 +486,9 @@ def check_download_fail_closed(shells, src_rules, stubdir):
         "get_genome",
         {
             "{config.genome_fasta}": "override.fa",
-            "{config.genome_url}": "https://example.invalid/genome.fa.gz",
-            "{config.genome_url_toplevel}": "https://example.invalid/toplevel.fa.gz",
+            "{config.ref_species}": "homo_sapiens",
+            "{config.ref_release}": "114",
+            "{config.ref_build}": "GRCh38",
         },
     )
     ann_override = render_override_shell(
@@ -486,7 +496,9 @@ def check_download_fail_closed(shells, src_rules, stubdir):
         "get_annotation",
         {
             "{config.annotation_gtf}": "override.gtf",
-            "{config.annotation_url}": "https://example.invalid/genes.gtf.gz",
+            "{config.ref_species}": "homo_sapiens",
+            "{config.ref_release}": "114",
+            "{config.ref_build}": "GRCh38",
         },
     )
     work = tempfile.mkdtemp(prefix="oxo-dl-")
@@ -615,7 +627,7 @@ def check_download_fail_closed(shells, src_rules, stubdir):
         with open(os.path.join(d, "resources", "genome.fasta"), "rb") as fh:
             check(fh.read() == b">chrA\nTTTT\n", "get_genome 416 recovery content mismatch")
         check(
-            len(read_text(curl_log).splitlines()) == 2,
+            len(download_lines(curl_log)) == 2,
             "get_genome did not restart once after HTTP 416",
         )
 
@@ -644,7 +656,7 @@ def check_download_fail_closed(shells, src_rules, stubdir):
         with open(os.path.join(d, "resources", "genome.fasta"), "rb") as fh:
             check(fh.read() == b">chrA\nGGGG\n", "silent-416 recovery content mismatch")
         check(
-            len(read_text(curl_log).splitlines()) == 2,
+            len(download_lines(curl_log)) == 2,
             "get_genome did not restart once after curl-8 silent 416",
         )
 
@@ -760,7 +772,7 @@ def check_download_fail_closed(shells, src_rules, stubdir):
         with open(os.path.join(d, "resources", "genome.gtf"), "rb") as fh:
             check(fh.read() == valid_gtf, "annotation silent-416 content mismatch")
         check(
-            len(read_text(curl_log).splitlines()) == 2,
+            len(download_lines(curl_log)) == 2,
             "get_annotation did not restart once after silent 416",
         )
 

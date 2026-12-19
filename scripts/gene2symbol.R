@@ -37,10 +37,12 @@
 # for the full sync record.
 #
 # Offline symbol map (optional, config key `gene_symbol_map`): when the
-# fifth argument is non-empty, no Ensembl/biomaRt request is made at all.
-# Symbols are read from a local two-column TSV with header
-# `gene_id<TAB>symbol`; the rest of the pipeline is unchanged, so missing
-# ids are dropped by the merge and an empty symbol keeps the gene id.
+# fifth argument is non-empty, no Ensembl/biomaRt request is made at all
+# and biomaRt/tidyverse are not loaded. Symbols are read from a local
+# two-column TSV with header `gene_id<TAB>symbol`; the rest of the pipeline
+# is unchanged, so missing ids are dropped by the merge and an empty symbol
+# keeps the gene id. The output is cleared before the run and written
+# atomically only after success.
 #
 # Usage: gene2symbol.R <input.tsv> <output.tsv> <species> <log> [gene_symbol_map]
 #   species: biomaRt dataset suffix, e.g. "hsapiens" (upstream
@@ -49,6 +51,12 @@
 #   gene_symbol_map: optional local TSV map (header gene_id<TAB>symbol).
 #            Empty or omitted = query biomaRt (the upstream behaviour).
 args <- commandArgs(trailingOnly = TRUE)
+if (length(args) < 4) {
+  stop(
+    "Usage: gene2symbol.R <input.tsv> <output.tsv> <species> <log> ",
+    "[gene_symbol_map] (got ", length(args), " arguments)"
+  )
+}
 in_file <- args[[1]]
 out_file <- args[[2]]
 species <- args[[3]]
@@ -60,10 +68,36 @@ log <- file(log_file, open = "wt")
 sink(log)
 sink(log, type = "message")
 
-library(biomaRt)
-library(tidyverse)
-# useful error messages upon aborting
-library("cli")
+# Clear stale declared output before validation/computation.
+dir.create(dirname(out_file), showWarnings = FALSE, recursive = TRUE)
+unlink(out_file)
+
+write_atomic <- function(path, writer) {
+  tmp <- paste0(path, ".tmp.", Sys.getpid())
+  on.exit(unlink(tmp), add = TRUE)
+  writer(tmp)
+  if (!file.exists(tmp) || is.na(file.info(tmp)$size) || file.info(tmp)$size <= 0) {
+    stop("failed to write a non-empty output file: ", path)
+  }
+  if (!file.rename(tmp, path)) {
+    stop("failed to move staged output into place: ", path)
+  }
+}
+
+if (!file.exists(in_file)) {
+  stop("input counts file does not exist: ", in_file)
+}
+if (is.na(file.info(in_file)$size) || file.info(in_file)$size == 0) {
+  stop("input counts file is empty: ", in_file)
+}
+
+df <- read.table(in_file, sep = "\t", header = TRUE, check.names = FALSE)
+if (!("gene" %in% colnames(df))) {
+  stop("input table must contain a 'gene' column: ", in_file)
+}
+if (nrow(df) == 0) {
+  stop("input table has no gene rows: ", in_file)
+}
 
 # Read a local gene-id -> symbol map (TSV, header gene_id<TAB>symbol).
 # Returns a data frame with biomaRt::getBM()'s column names so the merge
@@ -83,6 +117,9 @@ read_gene_symbol_map <- function(map_file) {
   if (!identical(colnames(map), c("gene_id", "symbol"))) {
     stop("gene_symbol_map must be a two-column TSV with header ",
          "'gene_id<TAB>symbol': ", map_file)
+  }
+  if (any(!nzchar(map$gene_id))) {
+    stop("gene_symbol_map contains an empty gene_id: ", map_file)
   }
   dup <- unique(map$gene_id[duplicated(map$gene_id)])
   if (length(dup) > 0) {
@@ -169,72 +206,81 @@ read_gene_symbol_map <- function(map_file) {
         mart = m)
 }
 
-# this variable holds a mirror name until
-# useEnsembl succeeds ("www" is last, because
-# of very frequent "Internal Server Error"s).
-# On exhaustion (waf_fallback_required) the
-# browser-UA fallback takes over below.
 offline_map <- nzchar(gene_symbol_map)
-mart <- "useast"
-rounds <- 0
-waf_fallback_required <- FALSE
-while ( !offline_map && class(mart)[[1]] != "Mart" && !waf_fallback_required ) {
-  mart <- tryCatch(
-    {
-      # done here, because error function does not
-      # modify outer scope variables, I tried
-      if (mart == "www") rounds <- rounds + 1
-      # equivalent to useMart, but you can choose
-      # the mirror instead of specifying a host
-      biomaRt::useEnsembl(
-        biomart = "ENSEMBL_MART_ENSEMBL",
-        dataset = str_c(species, "_gene_ensembl"),
-        mirror = mart
-      )
-    },
-    error = function(e) {
-      # change or make configurable if you want more or
-      # less rounds of tries of all the mirrors
-      if (rounds >= 3) {
-        waf_fallback_required <<- TRUE
-        return(list())  # placeholder; while-loop exits via the flag
-      }
-      # hop to next mirror
-      mart <- switch(mart,
-                     useast = "asia",
-                     asia = "www",
-                     www = {
-                       # wait before starting another round through the mirrors,
-                       # hoping that intermittent problems disappear
-                       Sys.sleep(30)
-                       "useast"
-                     }
-              )
-    }
-  )
-}
-
-
-df <- read.table(in_file, sep='\t', header=1)
-
-g2g <- if (offline_map) {
+if (offline_map) {
   message("gene_symbol_map set: reading symbols offline from ", gene_symbol_map)
-  read_gene_symbol_map(gene_symbol_map)
-} else if (class(mart)[[1]] == "Mart") {
-  biomaRt::getBM(
-      attributes = c( "ensembl_gene_id",
-                      "external_gene_name"),
-      filters = "ensembl_gene_id",
-      values = df$gene,
-      mart = mart,
-      )
+  g2g <- read_gene_symbol_map(gene_symbol_map)
 } else {
-  message("All Ensembl mirrors exhausted -- switching to ",
-          "browser-UA WAF fallback ...")
-  .waf_fallback_getBM(df)
+  library(biomaRt)
+  library(tidyverse)
+  # useful error messages upon aborting
+  library("cli")
+  if (!nzchar(species)) {
+    stop("biomart species must not be empty")
+  }
+
+  # this variable holds a mirror name until
+  # useEnsembl succeeds ("www" is last, because
+  # of very frequent "Internal Server Error"s).
+  # On exhaustion (waf_fallback_required) the
+  # browser-UA fallback takes over below.
+  mart <- "useast"
+  rounds <- 0
+  waf_fallback_required <- FALSE
+  while (class(mart)[[1]] != "Mart" && !waf_fallback_required) {
+    mart <- tryCatch(
+      {
+        # done here, because error function does not
+        # modify outer scope variables, I tried
+        if (mart == "www") rounds <- rounds + 1
+        # equivalent to useMart, but you can choose
+        # the mirror instead of specifying a host
+        biomaRt::useEnsembl(
+          biomart = "ENSEMBL_MART_ENSEMBL",
+          dataset = str_c(species, "_gene_ensembl"),
+          mirror = mart
+        )
+      },
+      error = function(e) {
+        # change or make configurable if you want more or
+        # less rounds of tries of all the mirrors
+        if (rounds >= 3) {
+          waf_fallback_required <<- TRUE
+          return(list())  # placeholder; while-loop exits via the flag
+        }
+        # hop to next mirror
+        mart <- switch(mart,
+                       useast = "asia",
+                       asia = "www",
+                       www = {
+                         # wait before starting another round through the mirrors,
+                         # hoping that intermittent problems disappear
+                         Sys.sleep(30)
+                         "useast"
+                       }
+                )
+      }
+    )
+  }
+
+  g2g <- if (class(mart)[[1]] == "Mart") {
+    biomaRt::getBM(
+        attributes = c( "ensembl_gene_id",
+                        "external_gene_name"),
+        filters = "ensembl_gene_id",
+        values = df$gene,
+        mart = mart,
+        )
+  } else {
+    message("All Ensembl mirrors exhausted -- switching to ",
+            "browser-UA WAF fallback ...")
+    .waf_fallback_getBM(df)
+  }
 }
 
-annotated <- merge(df, g2g, by.x="gene", by.y="ensembl_gene_id")
+annotated <- merge(df, g2g, by.x = "gene", by.y = "ensembl_gene_id")
 annotated$gene <- ifelse(annotated$external_gene_name == '', annotated$gene, annotated$external_gene_name)
 annotated$external_gene_name <- NULL
-write.table(annotated, out_file, sep='\t', row.names=F)
+write_atomic(out_file, function(path) {
+  write.table(annotated, path, sep = '\t', row.names = FALSE)
+})
