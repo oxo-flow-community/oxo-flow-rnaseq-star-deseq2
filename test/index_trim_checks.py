@@ -97,21 +97,47 @@ while i < len(args):
         i += 2
     else:
         i += 1
-for key in ("--out1", "--out2", "--unpaired1", "--unpaired2", "--failed_out"):
+
+def mkparent(path):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+
+# Primary trimmed reads are written as real gzip streams.
+for key in ("--out1", "--out2"):
     path = flags.get(key)
     if not path:
         continue
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    if os.environ.get("STUB_FASTP_BAD_GZ") == "1" and key == "--out1":
+    mkparent(path)
+    if os.environ.get("STUB_FASTP_BAD_GZ") == "1" and key == os.environ.get("STUB_FASTP_BAD_GZ_KEY", "--out1"):
         open(path, "wb").write(b"not-a-gzip-stream")
+        continue
+    if os.environ.get("STUB_FASTP_PRIMARY_EMPTY") == "1" and key == "--out1":
+        open(path, "wb").close()
         continue
     with gzip.open(path, "wb") as fh:
         fh.write(("@SEQ\\nACGT\\n+\\nIIII\\n").encode())
+
+# Real fastp 1.0.1 Writer::init opens --unpaired1/--unpaired2/--failed_out
+# with fopen("wb") even when there are no such reads, leaving 0-byte files.
+optional = [k for k in ("--unpaired1", "--unpaired2", "--failed_out") if k in flags]
+for idx, key in enumerate(optional):
+    path = flags[key]
+    mkparent(path)
+    if os.environ.get("STUB_FASTP_MISSING_OPTIONAL") == "1":
+        continue
+    if os.environ.get("STUB_FASTP_OPTIONAL_VALID") == "1":
+        with gzip.open(path, "wb") as fh:
+            fh.write(("@OPT\\nACGT\\n+\\nIIII\\n").encode())
+        continue
+    if os.environ.get("STUB_FASTP_OPTIONAL_BAD_GZ") == "1" and idx == 0:
+        open(path, "wb").write(b"not-a-gzip-optional-stream")
+        continue
+    open(path, "wb").close()
+
 for key in ("--json", "--html"):
     path = flags.get(key)
     if not path:
         continue
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    mkparent(path)
     if os.environ.get("STUB_FASTP_EMPTY_REPORT") == "1" and key == "--html":
         open(path, "w").close()
     else:
@@ -393,13 +419,71 @@ def check_fastp(plan, src_rules, stubdir):
             rc, _, err = run_shell(cmd, d, {"STUB_FASTP_LOG": log}, stubdir)
             check(rc == 0, "{} success path failed: {}".format(rule, err))
             outs = plan[name]["outputs_expanded"]
-            for out in outs:
+            # Primary trimmed reads + reports are non-empty; optional
+            # unpaired/failed outputs are 0-byte when unused (real fastp 1.0.1).
+            if rule == "fastp_pe":
+                primary = outs[:2]
+                optional = outs[2:5]
+                reports = outs[5:7]
+            else:
+                primary = outs[:1]
+                optional = outs[1:2]
+                reports = outs[2:4]
+            for out in primary:
                 p = os.path.join(d, out)
-                check(os.path.isfile(p) and os.path.getsize(p) > 0, "{} missing output {}".format(rule, out))
+                check(os.path.isfile(p) and os.path.getsize(p) > 0, "{} missing primary output {}".format(rule, out))
+                with gzip.open(p, "rb") as fh:
+                    check(fh.read().startswith(b"@"), "{} primary {} not gzip FASTQ".format(rule, out))
+            for out in optional:
+                p = os.path.join(d, out)
+                check(os.path.isfile(p), "{} optional output missing {}".format(rule, out))
+                check(os.path.getsize(p) == 0,
+                      "{} stub should model fastp 0-byte optional output: {} (size {})".format(
+                          rule, out, os.path.getsize(p)))
+            for out in reports:
+                p = os.path.join(d, out)
+                check(os.path.isfile(p) and os.path.getsize(p) > 0, "{} missing report {}".format(rule, out))
             args = read_text(log)
             if rule == "fastp_pe":
                 check("--detect_adapter_for_pe" in args, "fastp_pe global adapters missing")
             check("--trim_poly_x" in args, "{} global extra args missing".format(rule))
+
+            # Optional outputs that are non-empty must still be valid gzip.
+            d = os.path.join(work, rule + "-opt-valid")
+            os.makedirs(d)
+            rc, _, err = run_shell(cmd, d, {"STUB_FASTP_OPTIONAL_VALID": "1"}, stubdir)
+            check(rc == 0, "{} rejected non-empty valid-gzip optional outputs: {}".format(rule, err))
+            for out in optional:
+                p = os.path.join(d, out)
+                with gzip.open(p, "rb") as fh:
+                    check(fh.read().startswith(b"@"), "{} optional valid gzip check failed".format(rule))
+
+            # 0-byte primary trimmed output fails closed.
+            d = os.path.join(work, rule + "-primary-empty")
+            os.makedirs(d)
+            rc, _, _ = run_shell(cmd, d, {"STUB_FASTP_PRIMARY_EMPTY": "1"}, stubdir)
+            check(rc != 0, "{} accepted 0-byte primary trimmed output".format(rule))
+            for out in outs:
+                check(not os.path.exists(os.path.join(d, out)),
+                      "{} left output after empty primary".format(rule))
+
+            # Corrupt optional non-empty output fails closed.
+            d = os.path.join(work, rule + "-opt-bad")
+            os.makedirs(d)
+            rc, _, _ = run_shell(cmd, d, {"STUB_FASTP_OPTIONAL_BAD_GZ": "1"}, stubdir)
+            check(rc != 0, "{} accepted non-empty corrupt optional output".format(rule))
+            for out in outs:
+                check(not os.path.exists(os.path.join(d, out)),
+                      "{} left output after corrupt optional".format(rule))
+
+            # Missing optional output fails closed (declared output contract).
+            d = os.path.join(work, rule + "-opt-missing")
+            os.makedirs(d)
+            rc, _, _ = run_shell(cmd, d, {"STUB_FASTP_MISSING_OPTIONAL": "1"}, stubdir)
+            check(rc != 0, "{} accepted missing optional output".format(rule))
+            for out in outs:
+                check(not os.path.exists(os.path.join(d, out)),
+                      "{} left output after missing optional".format(rule))
 
             # failure: outputs (including stale) removed
             d = os.path.join(work, rule + "-fail")
@@ -414,14 +498,20 @@ def check_fastp(plan, src_rules, stubdir):
                 check(not os.path.exists(os.path.join(d, out)),
                       "{} left output/stale {} after failure".format(rule, out))
 
-            # corrupt gzip output fails closed
-            d = os.path.join(work, rule + "-badgz")
-            os.makedirs(d)
-            rc, _, _ = run_shell(cmd, d, {"STUB_FASTP_BAD_GZ": "1"}, stubdir)
-            check(rc != 0, "{} accepted corrupt gzip output".format(rule))
-            for out in outs:
-                check(not os.path.exists(os.path.join(d, out)),
-                      "{} left output after corrupt gzip".format(rule, out))
+            # corrupt primary gzip output fails closed (both R1 and R2 for PE)
+            bad_keys = ["--out1", "--out2"] if rule == "fastp_pe" else ["--out1"]
+            for bad_key in bad_keys:
+                d = os.path.join(work, rule + "-badgz-" + bad_key.strip("-"))
+                os.makedirs(d)
+                rc, _, _ = run_shell(
+                    cmd, d,
+                    {"STUB_FASTP_BAD_GZ": "1", "STUB_FASTP_BAD_GZ_KEY": bad_key},
+                    stubdir,
+                )
+                check(rc != 0, "{} accepted corrupt primary gzip {} output".format(rule, bad_key))
+                for out in outs:
+                    check(not os.path.exists(os.path.join(d, out)),
+                          "{} left output after corrupt gzip {}".format(rule, bad_key))
 
             # empty report fails closed
             d = os.path.join(work, rule + "-emptyreport")
@@ -483,6 +573,34 @@ def check_fastp(plan, src_rules, stubdir):
         args = read_text(log)
         check("--detect_adapter_for_pe" not in args, "fastp_se used paired-end adapter default")
         check("--trim_poly_x" in args, "fastp_se global extra missing")
+
+        # Mutation: revert fastp_pe to requiring non-empty gzip for all five
+        # data outputs; the real-fastp 0-byte optional default must make it fail.
+        src = src_rules["fastp_pe"]["shell"]
+        start = src.index("# Primary trimmed reads")
+        end = src.index('for f in "{output[5]}" "{output[6]}"; do', start)
+        old_loop = (
+            'for f in "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}"; do\n'
+            '    if [ ! -s "$f" ] || ! gzip -t "$f" 2>/dev/null; then\n'
+            '        rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"\n'
+            '        echo "ERROR: fastp output missing or not valid gzip for {sample}: $f" >&2\n'
+            '        exit 1\n'
+            '    fi\n'
+            'done\n'
+        )
+        mut_shell = render_fastp_shell(
+            {"fastp_pe": {"shell": src[:start] + old_loop + src[end:]}},
+            "fastp_pe", sample, "", "",
+        )
+        fixed_shell = render_fastp_shell(src_rules, "fastp_pe", sample, "", "")
+        d = os.path.join(work, "mutation-optional-nonempty")
+        os.makedirs(d)
+        rc_fixed, _, err_fixed = run_shell(fixed_shell, d, {}, stubdir)
+        check(rc_fixed == 0, "fixed fastp_pe rejected real 0-byte optional stub outputs: " + err_fixed)
+        d = os.path.join(work, "mutation-optional-nonempty-mut")
+        os.makedirs(d)
+        rc_mut, _, _ = run_shell(mut_shell, d, {}, stubdir)
+        check(rc_mut != 0, "mutation requiring non-empty optional outputs was not caught")
     finally:
         cleanup(work)
 

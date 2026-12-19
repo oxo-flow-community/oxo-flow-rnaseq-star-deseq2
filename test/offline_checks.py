@@ -83,7 +83,10 @@ def check_expanded_shells(shells):
         "{effective_threads}",
         "{effective_memory_mb}",
         "{input[",
+        "{input}",
         "{output[",
+        "{output}",
+        "{variable}",
         "{contrast}",
     ]
     check("get_genome" in shells, "debug output missing get_genome shell")
@@ -141,7 +144,7 @@ def check_source_static():
     for name in star_names:
         sh = rules[name]["shell"]
         check(
-            "mktemp -d work/star_align_" in sh,
+            "mktemp -d \"work/star_align_" in sh,
             "{} lacks work/ mktemp scratch".format(name),
         )
         check("trap " in sh, "{} lacks scratch cleanup trap".format(name))
@@ -567,11 +570,20 @@ def check_download_fail_closed(shells, src_rules, stubdir):
             "get_genome left .part after success",
         )
 
-        # 4. existing valid output is kept on rerun without contacting curl.
+        default_genome_url = (
+            "https://ftp.ensembl.org/pub/release-114/fasta/homo_sapiens/dna/"
+            "Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz"
+        )
+
+        # 4a. existing valid output is kept on rerun when its provenance
+        # marker matches the current URL (no curl contact).
         d = os.path.join(work, "rerun-skip")
         os.makedirs(os.path.join(d, "resources"))
+        os.makedirs(os.path.join(d, "logs"))
         with open(os.path.join(d, "resources", "genome.fasta"), "wb") as fh:
             fh.write(b">chrA\nACGT\n")
+        with open(os.path.join(d, "logs", "get-genome.source"), "w") as fh:
+            fh.write(default_genome_url + "\n")
         rc, _, err = run_shell(
             genome_shell,
             d,
@@ -581,15 +593,39 @@ def check_download_fail_closed(shells, src_rules, stubdir):
         check(rc == 0, "get_genome rerun skipped valid output incorrectly: " + err)
         check(
             not os.path.exists(os.path.join(d, "curl.log")),
-            "get_genome rerun contacted curl despite valid output",
+            "get_genome rerun contacted curl despite matching provenance",
         )
 
-        # 5. complete valid .part is accepted without a ranged curl request.
+        # 4b. missing provenance marker is unknown source -> refetch, never
+        # silently stamp the old file with the new URL.
+        d = os.path.join(work, "rerun-no-marker")
+        os.makedirs(os.path.join(d, "resources"))
+        with open(os.path.join(d, "resources", "genome.fasta"), "wb") as fh:
+            fh.write(b">chrA\nOLDHUMAN\n")
+        curl_log = os.path.join(d, "curl.log")
+        rc, _, _ = run_shell(
+            genome_shell,
+            d,
+            stubdir,
+            {"STUB_CURL_FAIL": "1", "STUB_CURL_LOG": curl_log},
+        )
+        check(rc != 0, "get_genome reused output without provenance marker")
+        check(os.path.exists(curl_log), "get_genome did not contact curl for unmarked output")
+        check(
+            not os.path.exists(os.path.join(d, "resources", "genome.fasta")),
+            "get_genome kept unmarked output after failed refetch",
+        )
+
+        # 5a. complete valid .part + matching marker is accepted without a
+        # ranged curl request.
         d = os.path.join(work, "complete-part")
         os.makedirs(os.path.join(d, "resources"))
+        os.makedirs(os.path.join(d, "logs"))
         write_gz(
             os.path.join(d, "resources", "genome.fasta.part"), b">chrA\nACGT\n"
         )
+        with open(os.path.join(d, "logs", "get-genome.source"), "w") as fh:
+            fh.write(default_genome_url + "\n")
         rc, _, err = run_shell(
             genome_shell,
             d,
@@ -602,7 +638,28 @@ def check_download_fail_closed(shells, src_rules, stubdir):
             check(fh.read() == b">chrA\nACGT\n", "get_genome complete-part content mismatch")
         check(
             not os.path.exists(os.path.join(d, "curl.log")),
-            "get_genome contacted curl despite a complete valid part",
+            "get_genome contacted curl despite matching complete part",
+        )
+
+        # 5b. complete .part without a provenance marker is stale/unknown and
+        # must be discarded and refetched, not stamped with the current URL.
+        d = os.path.join(work, "complete-part-no-marker")
+        os.makedirs(os.path.join(d, "resources"))
+        write_gz(
+            os.path.join(d, "resources", "genome.fasta.part"), b">chrA\nOLDPART\n"
+        )
+        curl_log = os.path.join(d, "curl.log")
+        rc, _, _ = run_shell(
+            genome_shell,
+            d,
+            stubdir,
+            {"STUB_CURL_FAIL": "1", "STUB_CURL_LOG": curl_log},
+        )
+        check(rc != 0, "get_genome reused complete .part without provenance marker")
+        check(os.path.exists(curl_log), "get_genome did not refetch unmarked .part")
+        check(
+            not os.path.exists(os.path.join(d, "resources", "genome.fasta")),
+            "get_genome installed unmarked .part after failed refetch",
         )
 
         # 6. HTTP 416 on resume discards the range and restarts from byte 0.
@@ -635,6 +692,9 @@ def check_download_fail_closed(shells, src_rules, stubdir):
         # a preexisting bad .part must trigger a restart from byte 0.
         d = os.path.join(work, "http-416-silent")
         os.makedirs(os.path.join(d, "resources"))
+        os.makedirs(os.path.join(d, "logs"))
+        with open(os.path.join(d, "logs", "get-genome.source"), "w") as fh:
+            fh.write(default_genome_url + "\n")
         with open(os.path.join(d, "resources", "genome.fasta.part"), "wb") as fh:
             fh.write(b"stale-partial-tail")
         payload = os.path.join(d, "good.fa.gz")
@@ -751,6 +811,12 @@ def check_download_fail_closed(shells, src_rules, stubdir):
         # 10b. curl 8.x silent 416 on an annotation .part also restarts.
         d = os.path.join(work, "gtf-silent416")
         os.makedirs(os.path.join(d, "resources"))
+        os.makedirs(os.path.join(d, "logs"))
+        with open(os.path.join(d, "logs", "get-annotation.source"), "w") as fh:
+            fh.write(
+                "https://ftp.ensembl.org/pub/release-114/gtf/homo_sapiens/"
+                "Homo_sapiens.GRCh38.114.gtf.gz\n"
+            )
         with open(os.path.join(d, "resources", "genome.gtf.part"), "wb") as fh:
             fh.write(b"stale-gtf-part")
         payload = os.path.join(d, "good.gtf.gz")

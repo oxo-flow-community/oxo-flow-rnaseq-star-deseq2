@@ -24,13 +24,17 @@ echo "==> dry-run with default config"
 "$OXO" dry-run main.oxoflow --samples first:1 > "$TMP/dryrun.txt" 2>&1
 grep -Eq "would execute|To execute:" "$TMP/dryrun.txt"
 
-echo "==> debug: expanded commands contain no literal {wildcards}"
+echo "==> debug: expanded commands contain no literal {placeholders}"
 "$OXO" debug main.oxoflow > "$TMP/debug.txt" 2>&1
-if grep -q '{sample}' "$TMP/debug.txt"; then
-    echo "unexpanded wildcards in debug output"; exit 1
+# Only shell bodies are expanded commands; rule Description text may
+# legitimately mention placeholder names as documentation.
+awk '/^  Shell \(expanded\):/{inshell=1; next} /^  [A-Za-z].*:/{inshell=0} inshell{print}' \
+    "$TMP/debug.txt" > "$TMP/debug-shells.txt"
+if [ ! -s "$TMP/debug-shells.txt" ]; then
+    echo "no expanded shell sections found in debug output"; exit 1
 fi
-if grep -q '{config\.' "$TMP/debug.txt"; then
-    echo "unexpanded config placeholders in debug output"; exit 1
+if grep -Eq '\{(sample|variable|contrast|config\.|meta\.|input\[|input\}|output\[|output\}|threads\}|effective_threads\}|effective_memory_mb\})' "$TMP/debug-shells.txt"; then
+    echo "unexpanded placeholders in expanded shells"; exit 1
 fi
 
 echo "==> offline checks (fixtures, fail-closed shells, placeholder expansion)"

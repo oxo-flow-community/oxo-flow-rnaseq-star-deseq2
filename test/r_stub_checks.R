@@ -327,8 +327,7 @@ bad_samples <- list(
   no_col = file.path(work, "no_col.tsv"),
   dup = file.path(work, "dup.tsv"),
   missing_sample = file.path(work, "missing_sample.tsv"),
-  extra_sample = file.path(work, "extra_sample.tsv"),
-  base_missing = file.path(work, "base.tsv")
+  extra_sample = file.path(work, "extra_sample.tsv")
 )
 writeLines(character(0), bad_samples$empty)
 writeLines(c("sample_name\ttreatment_2\tjointly_handled",
@@ -418,6 +417,42 @@ tab_str <- read_contrast(r_str$tab)
 check(max(abs(tab_str$log2FoldChange - tab_def$log2FoldChange)) < 1e-9,
       "string-form contrast differs from equivalent list-form contrast")
 
+# multi-contrast string-form + trailing empty list-form entry:
+# treatment_1 is string-form, treatment_2 is list-form ("expr;").
+mix_exprs <- "c('treatment_1','treated','untreated');"
+r_mix1 <- run_contrast(d_def$rds, "treatment_1", "c-mix",
+                       cvars = multi_args$cvars, clevels = multi_args$clevels,
+                       contrasts = multi_args$contrasts, cexprs = mix_exprs)
+r_mix2 <- run_contrast(d_def$rds, "treatment_2", "c-mix",
+                       cvars = multi_args$cvars, clevels = multi_args$clevels,
+                       contrasts = multi_args$contrasts, cexprs = mix_exprs)
+check(r_mix1$status == 0 && r_mix2$status == 0,
+      paste("mixed string/trailing-empty multi-contrast failed:", log_text(r_mix1), log_text(r_mix2)))
+check(any(grepl("contrast=treatment_1\\|treated\\|untreated", r_mix1$trace)),
+      "mixed contrast treatment_1 wrong")
+check(any(grepl("contrast=treatment_2\\|treated\\|untreated", r_mix2$trace)),
+      "mixed contrast treatment_2 (trailing empty entry) wrong")
+tab_mix1 <- read_contrast(r_mix1$tab); tab_mix2 <- read_contrast(r_mix2$tab)
+check(max(abs(tab_mix1$log2FoldChange - tab_def$log2FoldChange)) < 1e-9,
+      "mixed string-form first contrast differs from list-form")
+check(max(abs(tab_mix2$log2FoldChange - tm2$log2FoldChange)) < 1e-9,
+      "mixed trailing-empty second contrast differs from list-form")
+
+# leading empty + second string-form (list-form first, string second)
+lead_exprs <- ";c('treatment_2','treated','untreated')"
+r_lead1 <- run_contrast(d_def$rds, "treatment_1", "c-lead",
+                        cvars = multi_args$cvars, clevels = multi_args$clevels,
+                        contrasts = multi_args$contrasts, cexprs = lead_exprs)
+r_lead2 <- run_contrast(d_def$rds, "treatment_2", "c-lead",
+                        cvars = multi_args$cvars, clevels = multi_args$clevels,
+                        contrasts = multi_args$contrasts, cexprs = lead_exprs)
+check(r_lead1$status == 0 && r_lead2$status == 0,
+      paste("leading-empty mixed contrast failed:", log_text(r_lead1), log_text(r_lead2)))
+check(any(grepl("contrast=treatment_1\\|treated\\|untreated", r_lead1$trace)),
+      "leading-empty first contrast wrong")
+check(any(grepl("contrast=treatment_2\\|treated\\|untreated", r_lead2$trace)),
+      "leading-empty second contrast wrong")
+
 # bad contrast configurations fail closed
 r_bad1 <- run_contrast(d_def$rds, "nope", "c-bad1")
 check(r_bad1$status != 0, "unknown contrast id accepted")
@@ -431,6 +466,11 @@ r_bad4 <- run_contrast(d_def$rds, "treatment_1", "c-bad4",
                        cexprs = "c('a','b','c')", contrasts = "treatment_1")
 # expression result with wrong variable should fail in stub results
 check(r_bad4$status != 0, "invalid string-form contrast accepted")
+r_bad5 <- run_contrast(d_def$rds, "treatment_1", "c-bad5",
+                       cvars = multi_args$cvars, clevels = multi_args$clevels,
+                       contrasts = multi_args$contrasts,
+                       cexprs = "c('treatment_1','treated','untreated');;")
+check(r_bad5$status != 0, "contrast_exprs entry-count mismatch accepted")
 
 # contrast variable not in custom design
 d_omit <- run_init("~ jointly_handled + treatment_1", samples_default, "omit")

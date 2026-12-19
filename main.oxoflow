@@ -35,8 +35,10 @@
 #   (genome: /pub/release-<R>/fasta/<species>/dna/<Species>.<build>.dna.
 #   primary_assembly.fa.gz with a toplevel fallback; annotation: /pub/
 #   release-<R>/gtf/<species>/<Species>.<build>.<R>.gtf.gz, both over
-#   HTTPS on ftp.ensembl.org). Only the HTTPS protocol branch is ported
-#   (upstream also probes FTP).
+#   HTTPS on ftp.ensembl.org). Upstream GRCh37 special case is preserved:
+#   build GRCh37 uses the Ensembl GRCh37 archive (/pub/grch37/release-<R>/)
+#   and annotation release 87 when the requested release is > 87. Only the
+#   HTTPS protocol branch is ported (upstream also probes FTP).
 #
 # Ported since 2026-08-26: get_sra (SRA branch), fastp_se (single-end
 # branch, gated on single_end), bwa_index and genome_faidx (gated on
@@ -123,7 +125,11 @@ raw_dir = "test/fixtures/raw"
 #     Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz  (plus toplevel fallback)
 #   https://ftp.ensembl.org/pub/release-114/gtf/homo_sapiens/
 #     Homo_sapiens.GRCh38.114.gtf.gz
-# Invalid values fail fast before any download.
+# Build GRCh37 follows the upstream wrappers' Ensembl GRCh37 archive:
+#   https://ftp.ensembl.org/pub/grch37/release-<R>/fasta/... and
+#   .../grch37/release-87/gtf/homo_sapiens/Homo_sapiens.GRCh37.87.gtf.gz
+#   (GTF release 87 is the last GRCh37 annotation release; requested
+#   releases > 87 map to 87). Invalid values fail fast before any download.
 ref_species = "homo_sapiens"
 ref_release = "114"
 ref_build = "GRCh38"
@@ -252,11 +258,15 @@ output = ["resources/genome.fasta"]
 # record has a header line and non-empty sequence) in a temp file and only
 # then moved into place. A valid local override is validated before an
 # atomic temp+mv copy so a bad override cannot destroy a good output. A
-# structurally valid output is kept on reruns (--rerun) when its recorded
-# source (logs/get-genome.source) matches the current URL, and an
-# already-complete .part is accepted without a ranged request; a changed
-# ref_species/ref_release/ref_build (or a local-override marker) invalidates
-# the old output/.part so the new reference is fetched. curl 7.x reports
+# structurally valid output is kept on reruns (--rerun) only when its
+# recorded source marker (logs/get-genome.source) is present AND matches the
+# current URLs; a missing marker is treated as unknown provenance and
+# refetches (so baseline/pre-marker outputs are migrated, not silently
+# relabelled), and a changed ref_species/ref_release/ref_build (or a
+# local-override marker) invalidates the old output/.part. An already-complete
+# .part is accepted without a ranged request only when the marker matches the
+# current URL pair; otherwise the stale .part is discarded and refetched.
+# curl 7.x reports
 # HTTP 416 on a resumed complete/oversized .part as a nonzero exit with
 # "416" on stderr, while curl 8.x returns success without touching the
 # stale .part; both paths discard the bad .part and restart from byte 0 once.
@@ -318,28 +328,39 @@ else
             exit 1
         fi
         species_cap="$(printf '%s' "$species" | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')"
-        base_url="https://ftp.ensembl.org/pub/release-${release}"
+        # Upstream ensembl-sequence wrapper special case: GRCh37 lives in the
+        # Ensembl GRCh37 archive (/pub/grch37/release-<R>/...).
+        if [ "$build" = "GRCh37" ]; then
+            base_url="https://ftp.ensembl.org/pub/grch37/release-${release}"
+        else
+            base_url="https://ftp.ensembl.org/pub/release-${release}"
+        fi
         primary_url="${base_url}/fasta/${species}/dna/${species_cap}.${build}.dna.primary_assembly.fa.gz"
         toplevel_url="${base_url}/fasta/${species}/dna/${species_cap}.${build}.dna.toplevel.fa.gz"
         prev_url=""
         if [ -f "$source_file" ]; then prev_url="$(cat "$source_file")"; fi
         source_matches=0
-        if [ -z "$prev_url" ] || [ "$prev_url" = "$primary_url" ] || [ "$prev_url" = "$toplevel_url" ]; then source_matches=1; fi
+        if [ -n "$prev_url" ] && { [ "$prev_url" = "$primary_url" ] || [ "$prev_url" = "$toplevel_url" ]; }; then source_matches=1; fi
         if valid_fasta "$out" && [ "$source_matches" -eq 1 ]; then
-            echo "resources/genome.fasta already present and structurally valid; skipping download"
-            if [ -z "$prev_url" ]; then printf '%s\n' "$primary_url" > "$source_file"; fi
+            echo "resources/genome.fasta already present and structurally valid; source matches $prev_url; skipping download"
         else
             if [ -n "$prev_url" ] && [ "$source_matches" -eq 0 ]; then
                 echo "reference source changed since the existing output was downloaded; refetching" >&2
+                rm -f "$out" "$part"
+            elif [ -z "$prev_url" ] && { [ -e "$out" ] || [ -e "$part" ]; }; then
+                echo "no provenance marker ($source_file) for existing genome files; source unknown, refetching" >&2
                 rm -f "$out" "$part"
             fi
             rm -f "$out"
             if [ -f "$part" ] && gzip -t "$part" 2>/dev/null; then
                 echo "found complete gzip part file $part; validating without re-downloading"
-                url="$primary_url"
+                url="$prev_url"
             else
                 probe=$(curl -fsIL --connect-timeout 30 --max-time 60 "$primary_url" >/dev/null 2>&1 && echo ok || echo fail)
                 if [ "$probe" = "ok" ]; then url="$primary_url"; else url="$toplevel_url"; fi
+                # Record the source before downloading so an interrupted
+                # download's .part can be resumed on the next invocation.
+                printf '%s\n' "$url" > "$source_file"
                 err=$(mktemp)
                 got=0
                 restarted=0
@@ -404,8 +425,9 @@ description = "Download the Ensembl reference gene annotation GTF (upstream get_
 # exactly 9 non-empty tab-separated fields) on source/temp, and atomic mv
 # into place only after validation; a bad local override is rejected before
 # touching a good output. The download source is recorded in
-# logs/get-annotation.source so a changed ref_* configuration refetches an
-# existing valid output / stale .part instead of reusing it.
+# logs/get-annotation.source; a changed ref_* configuration, a local-override
+# marker, or a missing provenance marker (unknown source) refetches instead
+# of reusing an existing valid output or stale .part.
 input = ["{config.annotation_gtf}"]
 output = ["resources/genome.gtf"]
 shell = """
@@ -462,24 +484,41 @@ else
             exit 1
         fi
         species_cap="$(printf '%s' "$species" | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')"
-        base_url="https://ftp.ensembl.org/pub/release-${release}"
-        annotation_url="${base_url}/gtf/${species}/${species_cap}.${build}.${release}.gtf.gz"
+        # Upstream ensembl-annotation wrapper special case: GRCh37 uses the
+        # Ensembl GRCh37 archive and release-87 annotation for requested
+        # releases > 87 (the archive's last GTF release; no GTFs beyond 87
+        # exist under /pub/grch37/).
+        gtf_release="${release}"
+        if [ "$build" = "GRCh37" ] && [ "$release" -gt 87 ]; then
+            gtf_release=87
+        fi
+        if [ "$build" = "GRCh37" ]; then
+            base_url="https://ftp.ensembl.org/pub/grch37/release-${gtf_release}"
+        else
+            base_url="https://ftp.ensembl.org/pub/release-${gtf_release}"
+        fi
+        annotation_url="${base_url}/gtf/${species}/${species_cap}.${build}.${gtf_release}.gtf.gz"
         prev_url=""
         if [ -f "$source_file" ]; then prev_url="$(cat "$source_file")"; fi
         source_matches=0
-        if [ -z "$prev_url" ] || [ "$prev_url" = "$annotation_url" ]; then source_matches=1; fi
+        if [ -n "$prev_url" ] && [ "$prev_url" = "$annotation_url" ]; then source_matches=1; fi
         if valid_gtf "$out" && [ "$source_matches" -eq 1 ]; then
-            echo "resources/genome.gtf already present and structurally valid; skipping download"
-            if [ -z "$prev_url" ]; then printf '%s\n' "$annotation_url" > "$source_file"; fi
+            echo "resources/genome.gtf already present and structurally valid; source matches $prev_url; skipping download"
         else
             if [ -n "$prev_url" ] && [ "$source_matches" -eq 0 ]; then
                 echo "annotation source changed since the existing output was downloaded; refetching" >&2
+                rm -f "$out" "$part"
+            elif [ -z "$prev_url" ] && { [ -e "$out" ] || [ -e "$part" ]; }; then
+                echo "no provenance marker ($source_file) for existing annotation files; source unknown, refetching" >&2
                 rm -f "$out" "$part"
             fi
             rm -f "$out"
             if [ -f "$part" ] && gzip -t "$part" 2>/dev/null; then
                 echo "found complete gzip part file $part; validating without re-downloading"
             else
+                # Record the source before downloading so an interrupted
+                # download's .part can be resumed on the next invocation.
+                printf '%s\n' "$annotation_url" > "$source_file"
                 err=$(mktemp)
                 got=0
                 restarted=0
@@ -551,7 +590,7 @@ scratch=$(mktemp -d work/star_index.XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
 stage="$scratch/star_genome"
 mkdir -p "$stage"
-STAR --runThreadN {threads} --runMode genomeGenerate --genomeFastaFiles {input[0]} --sjdbGTFfile {input[1]} {config.star_index_extra} --outTmpDir "$scratch/STARtmp" --genomeDir "$stage" >> logs/star_index_genome.log 2>&1
+STAR --runThreadN {threads} --runMode genomeGenerate --genomeFastaFiles "{input[0]}" --sjdbGTFfile "{input[1]}" {config.star_index_extra} --outTmpDir "$scratch/STARtmp" --genomeDir "$stage" >> logs/star_index_genome.log 2>&1
 if [ ! -s "$stage/genomeParameters.txt" ]; then
     echo "ERROR: STAR genomeGenerate produced no genomeParameters.txt sentinel" >&2
     exit 1
@@ -665,7 +704,7 @@ o1="{output[0]}.tmp.$$"
 o2="{output[1]}.tmp.$$"
 trap 'rm -rf "$tmp" "$o1" "$o2"' EXIT
 rm -f "{output[0]}" "{output[1]}"
-(fasterq-dump --temp "$tmp" --threads {threads} -x --outdir "$tmp" "{meta.sra}") >> logs/get-sra/{sample}.log 2>&1
+(fasterq-dump --temp "$tmp" --threads {threads} -x --outdir "$tmp" "{meta.sra}") >> "logs/get-sra/{sample}.log" 2>&1
 if [ ! -s "$tmp/{meta.sra}_1.fastq" ] || [ "$(head -c 1 "$tmp/{meta.sra}_1.fastq")" != "@" ]; then
     echo "ERROR: fasterq-dump produced no valid {meta.sra}_1.fastq" >&2
     exit 1
@@ -709,15 +748,31 @@ case "$adapters" in ''|*'{meta'.*) adapters="{config.fastp_adapters}" ;; esac
 extra="{meta.fastp_extra}"
 case "$extra" in ''|*'{meta'.*) extra="{config.fastp_extra}" ;; esac
 rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"
-if ! (fastp --thread {threads} $extra $adapters --in1 "{input[0]}" --in2 "{input[1]}" --out1 "{output[0]}" --out2 "{output[1]}" --unpaired1 "{output[2]}" --unpaired2 "{output[3]}" --failed_out "{output[4]}" --json "{output[6]}" --html "{output[5]}") >> logs/trimmed/{sample}.log 2>&1; then
+if ! (fastp --thread {threads} $extra $adapters --in1 "{input[0]}" --in2 "{input[1]}" --out1 "{output[0]}" --out2 "{output[1]}" --unpaired1 "{output[2]}" --unpaired2 "{output[3]}" --failed_out "{output[4]}" --json "{output[6]}" --html "{output[5]}") >> "logs/trimmed/{sample}.log" 2>&1; then
     rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"
     echo "ERROR: fastp failed for {sample}" >&2
     exit 1
 fi
-for f in "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}"; do
+# Primary trimmed reads (R1/R2) must exist, be non-empty and gzip-valid.
+for f in "{output[0]}" "{output[1]}"; do
     if [ ! -s "$f" ] || ! gzip -t "$f" 2>/dev/null; then
         rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"
-        echo "ERROR: fastp output missing or not valid gzip for {sample}: $f" >&2
+        echo "ERROR: fastp primary trimmed output missing or not valid gzip for {sample}: $f" >&2
+        exit 1
+    fi
+done
+# fastp 1.0.1 opens --unpaired1/--unpaired2/--failed_out even when there are
+# no such reads, leaving 0-byte files (not gzip streams). Accept exactly
+# 0-byte optional outputs; non-empty ones must still be valid gzip.
+for f in "{output[2]}" "{output[3]}" "{output[4]}"; do
+    if [ ! -f "$f" ]; then
+        rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"
+        echo "ERROR: fastp optional output missing for {sample}: $f" >&2
+        exit 1
+    fi
+    if [ -s "$f" ] && ! gzip -t "$f" 2>/dev/null; then
+        rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}" "{output[5]}" "{output[6]}"
+        echo "ERROR: fastp optional output is non-empty but not valid gzip for {sample}: $f" >&2
         exit 1
     fi
 done
@@ -758,18 +813,29 @@ case "$adapters" in ''|*'{meta'.*) adapters="{config.fastp_adapters_se}" ;; esac
 extra="{meta.fastp_extra}"
 case "$extra" in ''|*'{meta'.*) extra="{config.fastp_extra}" ;; esac
 rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
-if ! (fastp --thread {threads} $extra $adapters --in1 "{input[0]}" --out1 "{output[0]}" --failed_out "{output[1]}" --json "{output[3]}" --html "{output[2]}") >> logs/trimmed/{sample}.log 2>&1; then
+if ! (fastp --thread {threads} $extra $adapters --in1 "{input[0]}" --out1 "{output[0]}" --failed_out "{output[1]}" --json "{output[3]}" --html "{output[2]}") >> "logs/trimmed/{sample}.log" 2>&1; then
     rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
     echo "ERROR: fastp failed for {sample}" >&2
     exit 1
 fi
-for f in "{output[0]}" "{output[1]}"; do
-    if [ ! -s "$f" ] || ! gzip -t "$f" 2>/dev/null; then
-        rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
-        echo "ERROR: fastp output missing or not valid gzip for {sample}: $f" >&2
-        exit 1
-    fi
-done
+# Primary trimmed R1 must exist, be non-empty and gzip-valid.
+if [ ! -s "{output[0]}" ] || ! gzip -t "{output[0]}" 2>/dev/null; then
+    rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
+    echo "ERROR: fastp primary trimmed output missing or not valid gzip for {sample}: {output[0]}" >&2
+    exit 1
+fi
+# fastp 1.0.1 leaves --failed_out as a 0-byte file when there are no failed
+# reads; accept exactly 0-byte, validate gzip only when non-empty.
+if [ ! -f "{output[1]}" ]; then
+    rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
+    echo "ERROR: fastp optional failed output missing for {sample}: {output[1]}" >&2
+    exit 1
+fi
+if [ -s "{output[1]}" ] && ! gzip -t "{output[1]}" 2>/dev/null; then
+    rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
+    echo "ERROR: fastp optional failed output is non-empty but not valid gzip for {sample}: {output[1]}" >&2
+    exit 1
+fi
 for f in "{output[2]}" "{output[3]}"; do
     if [ ! -s "$f" ]; then
         rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}"
@@ -817,8 +883,8 @@ output = [
 ]
 shell = """
 set -euo pipefail
-mkdir -p logs/star work results/star/{sample}
-scratch=$(mktemp -d work/star_align_{sample}.XXXXXX)
+mkdir -p logs/star work "results/star/{sample}"
+scratch=$(mktemp -d "work/star_align_{sample}.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}"
 # stdout IS the BAM (--outStd), so the log redirect must not override
@@ -826,7 +892,7 @@ rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}"
 # declared output empty; rseqc died on 'file does not contain
 # alignment data'). STAR runs in a fresh work/ scratch dir; outputs are
 # validated there and moved into results/ only after full success.
-STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" "{input[3]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> logs/star/{sample}.log
+STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" "{input[3]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> "logs/star/{sample}.log"
 if [ ! -s "$scratch/Aligned.sortedByCoord.out.bam" ] || [ "$(od -An -tx1 -N2 "$scratch/Aligned.sortedByCoord.out.bam" | tr -d '[:space:]')" != "1f8b" ]; then
     echo "ERROR: STAR produced no BAM or a non-gzip/BGZF BAM for {sample}" >&2
     exit 1
@@ -865,11 +931,11 @@ output = [
 ]
 shell = """
 set -euo pipefail
-mkdir -p logs/star work results/star/{sample}
-scratch=$(mktemp -d work/star_align_{sample}.XXXXXX)
+mkdir -p logs/star work "results/star/{sample}"
+scratch=$(mktemp -d "work/star_align_{sample}.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}"
-STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" "{input[3]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> logs/star/{sample}.log
+STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" "{input[3]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> "logs/star/{sample}.log"
 if [ ! -s "$scratch/Aligned.sortedByCoord.out.bam" ] || [ "$(od -An -tx1 -N2 "$scratch/Aligned.sortedByCoord.out.bam" | tr -d '[:space:]')" != "1f8b" ]; then
     echo "ERROR: STAR produced no BAM or a non-gzip/BGZF BAM for {sample}" >&2
     exit 1
@@ -907,11 +973,11 @@ output = [
 ]
 shell = """
 set -euo pipefail
-mkdir -p logs/star work results/star/{sample}
-scratch=$(mktemp -d work/star_align_{sample}.XXXXXX)
+mkdir -p logs/star work "results/star/{sample}"
+scratch=$(mktemp -d "work/star_align_{sample}.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}"
-STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> logs/star/{sample}.log
+STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> "logs/star/{sample}.log"
 if [ ! -s "$scratch/Aligned.sortedByCoord.out.bam" ] || [ "$(od -An -tx1 -N2 "$scratch/Aligned.sortedByCoord.out.bam" | tr -d '[:space:]')" != "1f8b" ]; then
     echo "ERROR: STAR produced no BAM or a non-gzip/BGZF BAM for {sample}" >&2
     exit 1
@@ -949,11 +1015,11 @@ output = [
 ]
 shell = """
 set -euo pipefail
-mkdir -p logs/star work results/star/{sample}
-scratch=$(mktemp -d work/star_align_{sample}.XXXXXX)
+mkdir -p logs/star work "results/star/{sample}"
+scratch=$(mktemp -d "work/star_align_{sample}.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 rm -f "{output[0]}" "{output[1]}" "{output[2]}" "{output[3]}" "{output[4]}"
-STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> logs/star/{sample}.log
+STAR --runThreadN {effective_threads} --genomeDir resources/star_genome --readFilesIn "{input[2]}" --readFilesCommand gunzip -c --outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "{input[1]}" {config.star_align_extra} --outTmpDir "$scratch/STARtmp" --outFileNamePrefix "$scratch/" --limitBAMsortRAM $(( {effective_memory_mb} * 1000000 )) --outStd BAM_SortedByCoordinate > "$scratch/Aligned.sortedByCoord.out.bam" 2>> "logs/star/{sample}.log"
 if [ ! -s "$scratch/Aligned.sortedByCoord.out.bam" ] || [ "$(od -An -tx1 -N2 "$scratch/Aligned.sortedByCoord.out.bam" | tr -d '[:space:]')" != "1f8b" ]; then
     echo "ERROR: STAR produced no BAM or a non-gzip/BGZF BAM for {sample}" >&2
     exit 1
@@ -1251,6 +1317,10 @@ shell = """
 set -euo pipefail
 mkdir -p logs
 out="results/qc/multiqc_report.html"
+# {input} is the engine's space-separated multi-input list (a multi-value
+# placeholder cannot be double-quoted as one word); dirs is an intentional
+# word-split unique list passed to multiqc. Single-valued placeholders are
+# quoted throughout; sample/unit keys are validated upstream.
 dirs=$(for f in {input}; do dirname "$f"; done | sort -u)
 rm -f "$out"
 rc=0
@@ -1276,6 +1346,10 @@ conda = "envs/multiqc.yaml"
 [[rules]]
 name = "count_matrix"
 description = "Build the gene count matrix from STAR ReadsPerGene.out.tab, collapsing technical replicates (upstream count_matrix, count-matrix.py)"
+# {input} is the engine's space-separated multi-input list; a multi-value
+# placeholder cannot be double-quoted as one argument. All single-valued
+# path/config placeholders in this rule's script are quoted; count-matrix.py
+# receives the tab paths as positional arguments.
 expand_inputs = [
     { pattern = "results/star/{sample}/ReadsPerGene.out.tab", variables = { sample = "config.samples_list" } },
 ]

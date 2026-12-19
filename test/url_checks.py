@@ -436,6 +436,227 @@ def check_source_provenance(src_rules):
         cleanup(work)
 
 
+def check_missing_marker_refetch(src_rules):
+    """Missing provenance markers are unknown sources and must refetch."""
+    stubdir = make_stubdir()
+    work = tempfile.mkdtemp(prefix="oxo-url-nomarker-")
+    try:
+        # Existing valid human genome with NO marker + alternate ref config.
+        sh = render_ref_shell(src_rules, "get_genome", "danio_rerio", "115", "GRCz11")
+        d = os.path.join(work, "genome")
+        os.makedirs(os.path.join(d, "resources"))
+        with open(os.path.join(d, "resources", "genome.fasta"), "wb") as fh:
+            fh.write(b">chrA\nOLDHUMAN\n")
+        payload = valid_fasta_gz(work, "new.fa.gz", b">chrA\nNEWDANIO\n")
+        log = os.path.join(d, "curl.log")
+        rc, _, err = run_shell(
+            sh, d, {"STUB_CURL_PAYLOAD": payload, "STUB_CURL_LOG": log}, stubdir
+        )
+        check(rc == 0, "missing-marker alternate genome refetch failed: " + err)
+        want = (
+            "https://ftp.ensembl.org/pub/release-115/fasta/danio_rerio/dna/"
+            "Danio_rerio.GRCz11.dna.primary_assembly.fa.gz"
+        )
+        check(any(want in ln for ln in download_lines(log)),
+              "missing-marker genome did not fetch alternate URL: {}".format(read_text(log)))
+        check(
+            read_text(os.path.join(d, "resources", "genome.fasta")) == ">chrA\nNEWDANIO\n",
+            "missing-marker genome kept OLDHUMAN content",
+        )
+        check(
+            read_text(os.path.join(d, "logs", "get-genome.source")).strip() == want,
+            "missing-marker genome wrote wrong provenance marker",
+        )
+
+        # Existing valid annotation with NO marker + alternate ref config.
+        sh_a = render_ref_shell(src_rules, "get_annotation", "mus_musculus", "114", "GRCm39")
+        d = os.path.join(work, "annotation")
+        os.makedirs(os.path.join(d, "resources"))
+        with open(os.path.join(d, "resources", "genome.gtf"), "wb") as fh:
+            fh.write(b'chr1\tsynth\tgene\t1\t10\t.\t+\t.\tgene_id "old";\n')
+        payload_gtf = valid_gtf_gz(work, "new.gtf.gz")
+        log = os.path.join(d, "curl.log")
+        rc, _, err = run_shell(
+            sh_a, d, {"STUB_CURL_PAYLOAD": payload_gtf, "STUB_CURL_LOG": log}, stubdir
+        )
+        check(rc == 0, "missing-marker alternate annotation refetch failed: " + err)
+        want_a = (
+            "https://ftp.ensembl.org/pub/release-114/gtf/mus_musculus/"
+            "Mus_musculus.GRCm39.114.gtf.gz"
+        )
+        check(any(want_a in ln for ln in download_lines(log)),
+              "missing-marker annotation did not fetch alternate URL: {}".format(read_text(log)))
+        check(
+            read_text(os.path.join(d, "logs", "get-annotation.source")).strip() == want_a,
+            "missing-marker annotation marker wrong",
+        )
+        check(
+            b'gene_id "old"' not in open(os.path.join(d, "resources", "genome.gtf"), "rb").read(),
+            "missing-marker annotation kept old GTF",
+        )
+
+        # Complete stale .part with NO marker + alternate ref must not be reused.
+        sh = render_ref_shell(src_rules, "get_genome", "danio_rerio", "115", "GRCz11")
+        d = os.path.join(work, "genome-part")
+        os.makedirs(os.path.join(d, "resources"))
+        write_gz(os.path.join(d, "resources", "genome.fasta.part"), b">chrA\nOLDPART\n")
+        payload = valid_fasta_gz(work, "new2.fa.gz", b">chrA\nNEWPART\n")
+        log = os.path.join(d, "curl.log")
+        rc, _, err = run_shell(
+            sh, d, {"STUB_CURL_PAYLOAD": payload, "STUB_CURL_LOG": log}, stubdir
+        )
+        check(rc == 0, "missing-marker .part refetch failed: " + err)
+        check(len(download_lines(log)) == 1, "missing-marker .part was reused without download")
+        check(
+            read_text(os.path.join(d, "resources", "genome.fasta")) == ">chrA\nNEWPART\n",
+            "missing-marker .part content not replaced",
+        )
+        check(not os.path.exists(os.path.join(d, "resources", "genome.fasta.part")),
+              "missing-marker .part left behind")
+
+        # Annotation complete .part without marker behaves the same.
+        sh_a = render_ref_shell(src_rules, "get_annotation", "mus_musculus", "114", "GRCm39")
+        d = os.path.join(work, "annotation-part")
+        os.makedirs(os.path.join(d, "resources"))
+        write_gz(os.path.join(d, "resources", "genome.gtf.part"),
+                 b'chr1\tsynth\tgene\t1\t10\t.\t+\t.\tgene_id "old";\n')
+        payload_gtf = valid_gtf_gz(work, "new2.gtf.gz")
+        log = os.path.join(d, "curl.log")
+        rc, _, err = run_shell(
+            sh_a, d, {"STUB_CURL_PAYLOAD": payload_gtf, "STUB_CURL_LOG": log}, stubdir
+        )
+        check(rc == 0, "missing-marker annotation .part refetch failed: " + err)
+        check(len(download_lines(log)) == 1, "missing-marker annotation .part was reused")
+        check(
+            not os.path.exists(os.path.join(d, "resources", "genome.gtf.part")),
+            "missing-marker annotation .part left behind",
+        )
+
+        # Local overrides replace no-marker outputs directly (no curl) and
+        # stamp their own provenance marker.
+        d = os.path.join(work, "genome-local")
+        os.makedirs(os.path.join(d, "resources"))
+        with open(os.path.join(d, "resources", "genome.fasta"), "wb") as fh:
+            fh.write(b">chrA\nOLDHUMAN\n")
+        ov = os.path.join(work, "override.fa")
+        with open(ov, "wb") as fh:
+            fh.write(b">chrA\nLOCALFASTA\n")
+        log = os.path.join(d, "curl.log")
+        sh = render_ref_shell(
+            src_rules, "get_genome", "homo_sapiens", "114", "GRCh38", override=ov
+        )
+        rc, _, err = run_shell(
+            sh, d, {"STUB_CURL_LOG": log}, stubdir
+        )
+        check(rc == 0, "missing-marker local genome override failed: " + err)
+        check(not os.path.exists(log), "missing-marker local genome override used curl")
+        check(
+            read_text(os.path.join(d, "resources", "genome.fasta")) == ">chrA\nLOCALFASTA\n",
+            "missing-marker local genome override did not replace old output",
+        )
+        check(
+            read_text(os.path.join(d, "logs", "get-genome.source")).strip() == "local:" + ov,
+            "missing-marker local genome override marker wrong",
+        )
+
+        d = os.path.join(work, "annotation-local")
+        os.makedirs(os.path.join(d, "resources"))
+        with open(os.path.join(d, "resources", "genome.gtf"), "wb") as fh:
+            fh.write(b'chr1\tsynth\tgene\t1\t10\t.\t+\t.\tgene_id "old";\n')
+        ov_gtf = os.path.join(work, "override.gtf")
+        with open(ov_gtf, "wb") as fh:
+            fh.write(b'chr1\tsynth\tgene\t1\t10\t.\t+\t.\tgene_id "local";\n')
+        log = os.path.join(d, "curl.log")
+        sh_a = render_ref_shell(
+            src_rules, "get_annotation", "homo_sapiens", "114", "GRCh38", override=ov_gtf
+        )
+        rc, _, err = run_shell(
+            sh_a, d, {"STUB_CURL_LOG": log}, stubdir
+        )
+        check(rc == 0, "missing-marker local annotation override failed: " + err)
+        check(not os.path.exists(log), "missing-marker local annotation override used curl")
+        check(
+            b'gene_id "local"' in open(os.path.join(d, "resources", "genome.gtf"), "rb").read(),
+            "missing-marker local annotation override did not replace old GTF",
+        )
+        check(
+            read_text(os.path.join(d, "logs", "get-annotation.source")).strip() == "local:" + ov_gtf,
+            "missing-marker local annotation override marker wrong",
+        )
+    finally:
+        cleanup(stubdir)
+        cleanup(work)
+
+
+def check_grch37_branch(src_rules):
+    """Upstream Ensembl GRCh37 special case: grch37 archive + GTF release 87."""
+    stubdir = make_stubdir()
+    work = tempfile.mkdtemp(prefix="oxo-url-grch37-")
+    try:
+        payload = valid_fasta_gz(work, "g37.fa.gz", b">chrA\nGRCHTHIRTYSEVEN\n")
+        sh = render_ref_shell(src_rules, "get_genome", "homo_sapiens", "114", "GRCh37")
+        want_primary = (
+            "https://ftp.ensembl.org/pub/grch37/release-114/fasta/homo_sapiens/dna/"
+            "Homo_sapiens.GRCh37.dna.primary_assembly.fa.gz"
+        )
+        want_toplevel = want_primary.replace("primary_assembly", "toplevel")
+        d = os.path.join(work, "genome")
+        os.makedirs(d)
+        log = os.path.join(d, "curl.log")
+        rc, _, err = run_shell(
+            sh, d, {"STUB_CURL_PAYLOAD": payload, "STUB_CURL_LOG": log}, stubdir
+        )
+        check(rc == 0, "GRCh37 genome download path failed: " + err)
+        check(any(want_primary in ln for ln in download_lines(log)),
+              "GRCh37 genome primary URL wrong: {}".format(read_text(log)))
+        d = os.path.join(work, "genome-toplevel")
+        os.makedirs(d)
+        log = os.path.join(d, "curl.log")
+        rc, _, err = run_shell(
+            sh, d,
+            {"STUB_CURL_PAYLOAD": payload, "STUB_CURL_LOG": log, "STUB_CURL_PROBE_FAIL": "1"},
+            stubdir,
+        )
+        check(rc == 0, "GRCh37 genome toplevel fallback failed: " + err)
+        check(any(want_toplevel in ln for ln in download_lines(log)),
+              "GRCh37 genome toplevel URL wrong: {}".format(read_text(log)))
+
+        payload_gtf = valid_gtf_gz(work, "g37.gtf.gz")
+        want_gtf_87 = (
+            "https://ftp.ensembl.org/pub/grch37/release-87/gtf/homo_sapiens/"
+            "Homo_sapiens.GRCh37.87.gtf.gz"
+        )
+        for release, want in (("114", want_gtf_87), ("87", want_gtf_87)):
+            sh_a = render_ref_shell(src_rules, "get_annotation", "homo_sapiens", release, "GRCh37")
+            d = os.path.join(work, "annotation-" + release)
+            os.makedirs(d)
+            log = os.path.join(d, "curl.log")
+            rc, _, err = run_shell(
+                sh_a, d, {"STUB_CURL_PAYLOAD": payload_gtf, "STUB_CURL_LOG": log}, stubdir
+            )
+            check(rc == 0, "GRCh37 annotation failed for release {}: {}".format(release, err))
+            check(any(want in ln for ln in download_lines(log)),
+                  "GRCh37 annotation release {} URL wrong: {}".format(release, read_text(log)))
+        # Release <= 87 keeps the requested annotation release.
+        want_80 = (
+            "https://ftp.ensembl.org/pub/grch37/release-80/gtf/homo_sapiens/"
+            "Homo_sapiens.GRCh37.80.gtf.gz"
+        )
+        sh_a = render_ref_shell(src_rules, "get_annotation", "homo_sapiens", "80", "GRCh37")
+        d = os.path.join(work, "annotation-80")
+        os.makedirs(d)
+        log = os.path.join(d, "curl.log")
+        rc, _, err = run_shell(
+            sh_a, d, {"STUB_CURL_PAYLOAD": payload_gtf, "STUB_CURL_LOG": log}, stubdir
+        )
+        check(rc == 0, "GRCh37 annotation release 80 failed: " + err)
+        check(any(want_80 in ln for ln in download_lines(log)),
+              "GRCh37 annotation release<=87 URL wrong: {}".format(read_text(log)))
+    finally:
+        cleanup(stubdir)
+        cleanup(work)
+
+
 def check_no_ftp_in_workflow():
     text = read_text(os.path.join(ROOT, "main.oxoflow"))
     check("ftp://" not in text, "main.oxoflow still contains an ftp:// URL")
@@ -450,6 +671,8 @@ def main():
             ("reference alternate species/release/build URLs", lambda: check_alternate_refs(src_rules)),
             ("invalid ref values fail fast; local override bypasses", lambda: check_invalid_refs_fail_fast(src_rules)),
             ("reference source provenance markers", lambda: check_source_provenance(src_rules)),
+            ("missing provenance marker refetches (genome/GTF/.part)", lambda: check_missing_marker_refetch(src_rules)),
+            ("GRCh37 Ensembl archive special case", lambda: check_grch37_branch(src_rules)),
             ("no ftp:// URL remains", check_no_ftp_in_workflow),
         ]
     )

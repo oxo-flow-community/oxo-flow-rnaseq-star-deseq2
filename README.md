@@ -70,7 +70,11 @@ cd oxo-flow-rnaseq-star-deseq2
   (default GRCh38, release 114) are fetched automatically at run time over
   HTTPS from `https://ftp.ensembl.org/pub/release-<release>/...`, with the
   URLs derived from `ref_species`/`ref_release`/`ref_build` (e.g.
-  `mus_musculus`/`114`/`GRCm39` for mouse); invalid values fail fast. Set
+  `mus_musculus`/`114`/`GRCm39` for mouse); invalid values fail fast. Build
+  `GRCh37` follows the upstream wrappers' Ensembl GRCh37 archive
+  (`/pub/grch37/release-<release>/...`) and maps requested annotation
+  releases > 87 to GRCh37 GTF release 87 (the last GRCh37 annotation
+  release). Set
   `biomart_species` to match when changing species (`homo_sapiens` ->
   `hsapiens`, `mus_musculus` -> `mmusculus`). `gene_2_symbol` queries
   Ensembl biomaRt by default — **network access required** for both. For
@@ -144,7 +148,11 @@ semicolon-joined entry per contrast or empty for all list-form).
 `ref_species` / `ref_release` / `ref_build` derive the Ensembl genome
 (primary-assembly + toplevel fallback) and annotation HTTPS URLs —
 defaults render the release-114 GRCh38 URLs byte-for-byte and changing them
-invalidates a previously downloaded reference.
+invalidates a previously downloaded reference. The downloaded URL is recorded
+in `logs/get-genome.source` / `logs/get-annotation.source`; an existing
+reference or `.part` with no provenance marker is treated as unknown and
+refetched (then stamped), and a complete `.part` is resumed without a ranged
+request only when its marker matches the current URL.
 The non-default branches are gated flags, all off by default: `single_end`
 (single-end units, which provide only `<unit-key>_R1.fastq.gz`),
 `sra_accessions` (master switch for the `get_sra` SRA auto-feed — any
@@ -187,13 +195,13 @@ notes per row); they appear as `skip` in the default dry-run plan.
 
 | Upstream rule | oxo-flow rule | Tool (version) | Notes |
 |---|---|---|---|
-| get_genome | `get_genome` | curl 8.14.1 (conda) + Ensembl HTTPS | ensembl-sequence wrapper: primary-assembly URL with toplevel fallback, URLs derived from `ref_species`/`ref_release`/`ref_build` (validated, file-name species capitalised; HTTPS only, upstream also probes FTP); `logs/get-genome.source` records the source so a changed ref config refetches instead of reusing a stale output/.part; fail-closed strict shell: resumable `.part` (HTTP 416 restart on curl 7.x error and curl 8.x silent-success paths), `gzip -t` + full structural FASTA validation (trailing newline, every record header + sequence) on override/download/existing skip, temp-file + atomic mv, structurally valid existing output kept on rerun |
-| get_annotation | `get_annotation` | curl 8.14.1 (conda) + Ensembl HTTPS | ensembl-annotation wrapper, URL derived from `ref_species`/`ref_release`/`ref_build` and fetched over HTTPS (was FTP), `gzip -d` logic; `logs/get-annotation.source` source tracking; same fail-closed validation as `get_genome` plus full structural GTF validation (trailing newline, every non-comment record exactly 9 non-empty tab-separated fields); invalid local overrides are rejected before touching an existing output |
+| get_genome | `get_genome` | curl 8.14.1 (conda) + Ensembl HTTPS | ensembl-sequence wrapper: primary-assembly URL with toplevel fallback, URLs derived from `ref_species`/`ref_release`/`ref_build` (validated, file-name species capitalised; build GRCh37 uses the `/pub/grch37/release-<R>/` archive; HTTPS only, upstream also probes FTP); `logs/get-genome.source` records the source; a changed ref config, local override, or missing provenance marker refetches instead of reusing a stale output/.part (complete `.part` resumed only with matching marker); fail-closed strict shell: resumable `.part` (HTTP 416 restart on curl 7.x error and curl 8.x silent-success paths), `gzip -t` + full structural FASTA validation (trailing newline, every record header + sequence) on override/download/existing skip, temp-file + atomic mv, structurally valid existing output kept on rerun |
+| get_annotation | `get_annotation` | curl 8.14.1 (conda) + Ensembl HTTPS | ensembl-annotation wrapper, URL derived from `ref_species`/`ref_release`/`ref_build` and fetched over HTTPS (was FTP; build GRCh37 uses the `/pub/grch37/` archive and GTF release 87 for requested releases > 87), `gzip -d` logic; `logs/get-annotation.source` source tracking (changed ref config/local override/missing marker refetches; complete `.part` needs matching marker); same fail-closed validation as `get_genome` plus full structural GTF validation (trailing newline, every non-comment record exactly 9 non-empty tab-separated fields); invalid local overrides are rejected before touching an existing output |
 | star_index | `star_index` | STAR 2.7.11b | star/index wrapper verbatim; builds into a staged per-run `mktemp -d work/star_index.*` scratch (outside the engine checkpoint state), validates the sentinel, then swaps the staged index dir into `resources/star_genome` so a failed rebuild preserves an existing good index; strict shell |
-| fastp_pe | `fastp_pe` | fastp 1.0.1 | fastp wrapper verbatim (extra + adapters + reads + trimmed + json + html ordering); upstream per-unit `fastp_adapters`/`fastp_extra` lookup() columns → per-unit `{meta.fastp_adapters}`/`{meta.fastp_extra}` from the units sheet (`config/units.tsv`), with the global `[config] fastp_adapters`/`fastp_extra` as per-unit defaults (empty column → global value, both equal upstream defaults) |
+| fastp_pe | `fastp_pe` | fastp 1.0.1 | fastp wrapper verbatim (extra + adapters + reads + trimmed + json + html ordering); upstream per-unit `fastp_adapters`/`fastp_extra` lookup() columns → per-unit `{meta.fastp_adapters}`/`{meta.fastp_extra}` from the units sheet (`config/units.tsv`), with the global `[config] fastp_adapters`/`fastp_extra` as per-unit defaults (empty column → global value, both equal upstream defaults); shell validates primary trimmed R1/R2 (non-empty valid gzip) and JSON/HTML reports (non-empty); optional unpaired/failed outputs may be 0-byte when unused (real fastp 1.0.1 opens them even when empty) and are gzip-checked when non-empty, with stale outputs cleared before the run |
 | star_align | `star_align` (+ `star_align_raw`, `star_align_se`, `star_align_se_raw`) | STAR 2.7.11b | star/align wrapper verbatim: `--outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "<gtf>"` in the upstream extra-string order, `--readFilesCommand gunzip -c`, `--outStd BAM_SortedByCoordinate` to the BAM; STAR runs in a fresh `mktemp -d work/star_align_<sample>.*` scratch (outside the engine checkpoint state) and the ReadsPerGene/SJ/Logs/BAM outputs are validated (non-empty, BAM gzip magic, final STAR log) before being moved into `results/` with `mv -f` under `set -euo pipefail`. Upstream's one rule takes trimmed or raw, one or two reads per sample (get_fq + units.tsv); engine rules have fixed input patterns, so the port makes the 2×2 matrix explicit: PE-trimmed (default), PE-raw (`trimming_activate = false`), SE-trimmed, SE-raw — each gated so exactly one variant is active |
 | get_sra | `get_sra` | sra-tools 3.2.1 | fasterq-dump wrapper verbatim (`-x`, tmpdir via `mktemp -d`, log `logs/get-sra/{sample}.log`); per-unit auto-feed ported via the units sheet `sra` column: `{meta.sra}` routes each unit to its own accession, gated on `config.sra_accessions != ''` as the master switch (default empty → skip; upstream triggers per unit from the same column). Deviation: upstream writes uncompressed `sra/{accession}_1.fastq` and get_units_fastqs binds them as inputs; the port gzips into `<raw_dir>/<unit-key>_R{1,2}.fastq.gz` (the raw_dir naming convention) so the trimming/alignment rules consume the reads without per-unit input binding. Strict shell: fasterq-dump failure exits nonzero, the two FASTQs are validated (non-empty, FASTQ header) before gzip, written to temp files and moved into place; the temp dir is removed by an EXIT trap. On engines < 0.17.0 keep the default empty `sra_accessions` — the per-unit auto-feed requires the `{meta.*}` binding (oxo-flow >= 0.17.0) |
-| fastp_se | `fastp_se` | fastp 1.0.1 | fastp wrapper verbatim (single-end arg set: `--in1 --out1 --failed_out --json --html`); gated on `single_end && trimming_activate` (default off). Deviation: upstream writes the shared `{sample}-{unit}.json` for both SE and PE; the port names the SE report `{sample}_single.json` because two rules must not share an output file here |
+| fastp_se | `fastp_se` | fastp 1.0.1 | fastp wrapper verbatim (single-end arg set: `--in1 --out1 --failed_out --json --html`); gated on `single_end && trimming_activate` (default off). Deviation: upstream writes the shared `{sample}-{unit}.json` for both SE and PE; the port names the SE report `{sample}_single.json` because two rules must not share an output file here; shell validates primary trimmed R1 (non-empty valid gzip) and JSON/HTML reports; optional failed output may be 0-byte when unused and is gzip-checked when non-empty |
 | rseqc_gtf2bed | `rseqc_gtf2bed` | gffutils 0.13 | gtf2bed.py ported to CLI args; `annotation.db` is `temp_output` (= upstream `temp()`) |
 | rseqc_junction_annotation | `rseqc_junction_annotation` | RSeQC 5.0.4 | `junction_annotation.py -q 255 -i <bam> -r <bed> -o <prefix>` verbatim; strict shell, stale outputs cleared, and a missing/empty BED is only materialised as an empty file when the tool log reports `No splice junction found` (zero-junction branch); unexplained missing/empty output fails closed |
 | rseqc_junction_saturation | `rseqc_junction_saturation` | RSeQC 5.0.4 | `junction_saturation.py -q 255 ...` verbatim |
@@ -273,10 +281,13 @@ and the pinned dry-run plan to cover:
 
 - reference URL derivation from `ref_species`/`ref_release`/`ref_build`
   (default release-114 GRCh38 + alternate species/release/build + toplevel
-  fallback), fail-fast invalid ref values, HTTPS annotation download, and
-  source-provenance refetch of changed outputs/`.part` files;
+  fallback + GRCh37 archive/GTF-87 special case), fail-fast invalid ref
+  values, HTTPS annotation download, and source-provenance refetch of
+  changed/missing-marker outputs and `.part` files;
 - executed shell branches for bwa index, samtools faidx, fastp PE/SE
-  (including per-unit metadata and literal-placeholder fallbacks), all four
+  (including per-unit metadata and literal-placeholder fallbacks, real fastp
+  0-byte optional unpaired/failed output modeling, and a mutation reverting
+  to non-empty-optional validation), all four
   STAR alignment wiring variants, SRA download header validation, all seven
   RSeQC tools (zero-junction log-gated branch, invalid PDF/empty output),
   MultiQC report validation and stale-output cleanup;
@@ -295,7 +306,9 @@ and the pinned dry-run plan to cover:
 - R script branch checks using deterministic stub packages (base R only) and,
   when real `DESeq2`/`ashr` are available, real numeric DESeq2 checks of
   normalized counts, `samples_file`/`diffexp_model` result differences,
-  multi-contrast indexing, string-form contrasts and PCA outputs.
+  multi-contrast indexing, string-form contrasts (including mixed
+  string-form/list-form `contrast_exprs` with trailing/leading empty entries)
+  and PCA outputs.
 
 CI pins the oxo-flow v0.36.1 versioned release asset with its SHA-256 and
 runs the same script. Real DESeq2/ashr numeric checks print `SKIP` on the CI

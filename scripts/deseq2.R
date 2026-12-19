@@ -50,13 +50,25 @@ sink(log, type = "message")
 # run must never leave a previous run's files looking current.
 unlink(c(out_table, out_ma))
 
+split_preserving_empty <- function(value, sep) {
+  # strsplit() drops a trailing empty field; append a sentinel first so a
+  # trailing separator (e.g. "expr;" for a list-form following contrast)
+  # yields an explicit empty entry.
+  marker <- "__OXO_SPLIT_SENTINEL__"
+  while (grepl(marker, value, fixed = TRUE)) marker <- paste0(marker, "_")
+  parts <- strsplit(paste0(value, marker), sep, fixed = TRUE)[[1]]
+  n <- length(parts)
+  parts[n] <- substr(parts[n], 1, nchar(parts[n]) - nchar(marker))
+  parts
+}
+
 split_csv <- function(value, label, allow_empty = FALSE) {
   value <- trimws(value)
   if (!nzchar(value)) {
     if (allow_empty) return(character(0))
     stop(label, " must not be empty")
   }
-  parts <- trimws(strsplit(value, ",", fixed = TRUE)[[1]])
+  parts <- trimws(split_preserving_empty(value, ","))
   if (any(!nzchar(parts))) {
     stop(label, " contains an empty entry: '", value, "'")
   }
@@ -113,7 +125,7 @@ if (length(contrast_levels) != 0 && length(contrast_levels) != length(contrasts_
 }
 contrast_exprs <- character(0)
 if (nzchar(trimws(contrast_exprs_raw))) {
-  contrast_exprs <- strsplit(trimws(contrast_exprs_raw), ";", fixed = TRUE)[[1]]
+  contrast_exprs <- split_preserving_empty(trimws(contrast_exprs_raw), ";")
   if (length(contrast_exprs) != length(contrasts_all)) {
     stop(
       "contrast_exprs has ", length(contrast_exprs),

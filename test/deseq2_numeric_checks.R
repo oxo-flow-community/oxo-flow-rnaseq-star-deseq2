@@ -198,6 +198,27 @@ check(max(abs(t_str$log2FoldChange - t_def$log2FoldChange), na.rm = TRUE) < 1e-6
 check(max(abs(t_str$padj - t_def$padj), na.rm = TRUE) < 1e-6,
       "string-form contrast padj values differ from list-form")
 
+# Real executed mixed multi-contrast: first contrast string-form, second a
+# trailing-empty list-form entry ("expr;" must parse as two entries).
+mix_expr <- "c('treatment_1','treated','untreated');"
+mm1 <- run_contrast(d_def$rds, "c-mix-real", "treatment_1",
+                    contrasts = "treatment_1,treatment_2",
+                    cvars = "treatment_1,treatment_2", clevels = "treated,treated",
+                    cexprs = mix_expr)
+mm2 <- run_contrast(d_def$rds, "c-mix-real", "treatment_2",
+                    contrasts = "treatment_1,treatment_2",
+                    cvars = "treatment_1,treatment_2", clevels = "treated,treated",
+                    cexprs = mix_expr)
+check(mm1$status == 0 && mm2$status == 0,
+      paste("real mixed string/trailing-empty multi-contrast failed:",
+            log_text(mm1), log_text(mm2)))
+t_mix1 <- read.delim(mm1$tab, check.names = FALSE)
+t_mix2 <- read.delim(mm2$tab, check.names = FALSE)
+check(max(abs(t_mix1$log2FoldChange - t_def$log2FoldChange), na.rm = TRUE) < 1e-6,
+      "real mixed string-form first contrast differs from list-form")
+check(max(abs(t_mix2$log2FoldChange - tm2$log2FoldChange), na.rm = TRUE) < 1e-6,
+      "real mixed trailing-empty second contrast differs from list-form")
+
 cat("==> real PCA plots\n")
 run_pca <- function(rds, variable, tag) {
   outdir <- file.path(work, tag); dir.create(outdir, showWarnings = FALSE)

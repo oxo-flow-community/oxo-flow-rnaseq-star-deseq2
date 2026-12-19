@@ -310,7 +310,121 @@ def check_script_quoting_static(rules):
                 unquoted.append((name, m.group(0)))
         # count_matrix's {input} list is intentionally space-joined; no raw
         # placeholder may survive in the other script templates.
+        if "{input}" in script and name != "count_matrix":
+            unquoted.append((name, "{input}"))
     check(not unquoted, "unquoted script placeholders: {}".format(unquoted))
+
+
+def double_quoted_spans(text):
+    """Approximate double-quoted spans in a shell string (handles $(...) and quotes)."""
+    spans = []
+    i = 0
+    n = len(text)
+    state = "unquoted"
+    start = None
+    while i < n:
+        c = text[i]
+        if state == "unquoted":
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                state = "single"
+                i += 1
+                continue
+            if c == '"':
+                state = "double"
+                start = i
+                i += 1
+                continue
+            if c == "#" and (i == 0 or text[i - 1] in " \t\n"):
+                j = text.find("\n", i)
+                i = n if j == -1 else j
+                continue
+        elif state == "single":
+            if c == "'":
+                state = "unquoted"
+            i += 1
+            continue
+        else:  # double quoted
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                spans.append((start, i + 1))
+                state = "unquoted"
+                i += 1
+                continue
+            if c == "$" and i + 1 < n and text[i + 1] == "(":
+                depth = 1
+                i += 2
+                while i < n and depth > 0:
+                    if text[i] == "\\":
+                        i += 2
+                        continue
+                    if text[i] == "'":
+                        j = text.find("'", i + 1)
+                        i = n if j == -1 else j + 1
+                        continue
+                    if text[i] == '"':
+                        j = text.find('"', i + 1)
+                        i = n if j == -1 else j + 1
+                        continue
+                    if text[i] == "(":
+                        depth += 1
+                    elif text[i] == ")":
+                        depth -= 1
+                    i += 1
+                continue
+        i += 1
+    return spans
+
+
+def check_shell_quoting_static(rules):
+    """Every single-valued placeholder is double-quoted; multi/flag-list
+    expansions are explicit, documented allowlist exceptions."""
+    pat = re.compile(
+        r"\{(config\.[A-Za-z0-9_]+|input\[[0-9]+\]|input|output\[[0-9]+\]|"
+        r"meta\.[A-Za-z0-9_]+|sample|variable|contrast|threads|"
+        r"effective_threads|effective_memory_mb)\}"
+    )
+    numeric = {"{threads}", "{effective_threads}", "{effective_memory_mb}"}
+    flag_lists = {"{config.star_index_extra}", "{config.star_align_extra}"}
+    allowed_input_lists = {("multiqc", "{input}")}
+    unquoted = []
+    for name, rule in sorted(rules.items()):
+        sh = rule["shell"]
+        if not sh:
+            continue
+        spans = double_quoted_spans(sh)
+        for m in pat.finditer(sh):
+            tok = m.group(0)
+            if any(a < m.start() and m.end() <= b for a, b in spans):
+                continue
+            if tok in numeric or tok in flag_lists:
+                continue
+            if (name, tok) in allowed_input_lists:
+                continue
+            unquoted.append((name, tok))
+    check(not unquoted, "unquoted shell placeholders: {}".format(unquoted))
+
+    # Mutation: removing the quotes on star_index inputs must be caught.
+    mut_rules = {k: dict(v) for k, v in rules.items()}
+    mut_rules["star_index"]["shell"] = mut_rules["star_index"]["shell"].replace(
+        '--genomeFastaFiles "{input[0]}" --sjdbGTFfile "{input[1]}"',
+        "--genomeFastaFiles {input[0]} --sjdbGTFfile {input[1]}",
+        1,
+    )
+    check(
+        mut_rules["star_index"]["shell"] != rules["star_index"]["shell"],
+        "shell quoting mutation setup failed",
+    )
+    try:
+        check_shell_quoting_static(mut_rules)
+    except CheckFailure:
+        pass
+    else:
+        raise CheckFailure("unquoted star_index input mutation was not caught")
 
 
 def main():
@@ -322,6 +436,7 @@ def main():
         run_python_checks(
             [
                 ("script fields quote all placeholder arguments", lambda: check_script_quoting_static(rules)),
+                ("shell single-value placeholders quoted (documented list exceptions)", lambda: check_shell_quoting_static(rules)),
                 ("deseq2_init samples_file/model argv", lambda: check_deseq2_init(rules, cfg, stubdir)),
                 ("deseq2 parallel contrast argv", lambda: check_deseq2_script(rules, cfg, stubdir)),
                 ("pca scatter variable argv", lambda: check_pca_script(rules, cfg, stubdir)),
