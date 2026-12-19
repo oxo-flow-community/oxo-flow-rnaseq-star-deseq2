@@ -37,26 +37,91 @@ def read_text(path):
         return fh.read()
 
 
+SHELL_MARKER = "  Shell (expanded):"
+DEPENDENCIES_LINE_RE = re.compile(r"^  Dependencies:\s*\[")
+
+
 def parse_debug_shells(path):
-    """Extract {rule_name: expanded_shell} from `oxo-flow debug` output."""
+    """Extract {rule_name: expanded_shell} from `oxo-flow debug` output.
+
+    A rule section is ``── Rule: <name> ──`` followed by metadata lines.
+    The shell starts on the same line as ``Shell (expanded):`` (that first
+    shell line must be kept) and runs to the end of the section, excluding
+    an optional trailing ``Dependencies: [...]`` metadata line. This keeps
+    blank lines and arbitrary shell text (for example shell lines starting
+    with two spaces and ``Word:``) instead of truncating on heuristics.
+    """
     text = read_text(path)
     shells = {}
     for section in re.split(r"(?m)^── Rule: ", text)[1:]:
         name = section.split(" ──", 1)[0].strip()
         lines = section.splitlines()
-        shell_lines = []
-        in_shell = False
-        for line in lines:
-            if line.startswith("  Shell (expanded): "):
-                in_shell = True
-                shell_lines.append(line[len("  Shell (expanded): ") :])
-                continue
-            if in_shell:
-                if line == "" or line.startswith("  Dependencies:"):
-                    break
-                shell_lines.append(line)
-        if in_shell:
-            shells[name] = "\n".join(shell_lines).rstrip("\n")
+        shell_idx = None
+        for i, line in enumerate(lines):
+            if line.startswith(SHELL_MARKER):
+                shell_idx = i
+                break
+        if shell_idx is None:
+            continue
+        first = lines[shell_idx][len(SHELL_MARKER) :]
+        if first.startswith(" "):
+            first = first[1:]
+        body = [first] + lines[shell_idx + 1 :]
+        # Drop an optional trailing Dependencies metadata line (and any
+        # blank separator lines after it), keeping body internal blank lines.
+        j = len(body) - 1
+        while j >= 0 and body[j].strip() == "":
+            j -= 1
+        if j >= 0 and DEPENDENCIES_LINE_RE.match(body[j]):
+            body = body[:j]
+        shells[name] = "\n".join(body).rstrip("\n")
+    return shells
+
+
+def check_debug_shell_parser():
+    """Parser self-test: first line, blank lines, two-space+letter+colon
+    shell text, and metadata-looking shell text must all be captured."""
+    sample = (
+        "Debug: Debugging 2 rules\n"
+        "── Rule: demo_one ──\n"
+        "  Description: first {config.unquoted}\n"
+        "  Outputs: [\"out\"]\n"
+        "  Shell (expanded): line1 {config.foo}\n"
+        "line2\n"
+        "\n"
+        "  Label: value inside shell\n"
+        "  Outputs: text inside shell\n"
+        "  Dependencies: not metadata without JSON array\n"
+        "line4\n"
+        "  Dependencies: [\"dep\"]\n"
+        "\n"
+        "── Rule: demo_two ──\n"
+        "  Description: no shell\n"
+        "  Outputs: [\"out2\"]\n"
+        "  Dependencies: [\"demo_one\"]\n"
+    )
+    fd, path = tempfile.mkstemp(prefix="oxo-debug-parse-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(sample)
+        shells = parse_debug_shells(path)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    expected = (
+        "line1 {config.foo}\nline2\n\n  Label: value inside shell\n"
+        "  Outputs: text inside shell\n"
+        "  Dependencies: not metadata without JSON array\nline4"
+    )
+    check(
+        shells.get("demo_one") == expected,
+        "debug shell parser lost first/blank/two-space-colon lines: {!r}".format(
+            shells.get("demo_one")
+        ),
+    )
+    check("demo_two" not in shells, "debug shell parser invented shell for rule without one")
     return shells
 
 
@@ -1173,6 +1238,7 @@ def check_star_index(shells, stubdir):
 def main(argv):
     if len(argv) != 2:
         fail("usage: offline_checks.py <debug-output-file>")
+    check_debug_shell_parser()
     shells = parse_debug_shells(argv[1])
     check_expanded_shells(shells)
     check_source_static()

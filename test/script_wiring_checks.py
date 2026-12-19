@@ -298,89 +298,164 @@ def check_gene2symbol_and_python_scripts(rules, cfg, stubdir):
         cleanup(work)
 
 
-def check_script_quoting_static(rules):
+SCRIPT_PLACEHOLDER_RE = re.compile(
+    r"(\{config\.[^}]+\}|\{input\[[0-9]+\]\}|\{output\[[0-9]+\]\}|\{variable\}|\{contrast\})"
+)
+
+
+def _scan_shell(text):
+    """Lex a shell string into (double_quoted_spans, comment_spans).
+
+    Handles backslash escapes (including escaped quotes), single-quoted
+    regions, nested $(...) command substitutions with their own quotes, and
+    word-initial # comments. This is a lexical approximation for static
+    placeholder checks, not a full shell parser.
+    """
+    n = len(text)
+    double_spans = []
+    comment_spans = []
+    word_start = " \t\n;|&()<>"
+
+    def skip_single(i):
+        j = text.find("'", i + 1)
+        return n if j == -1 else j + 1
+
+    def skip_comment(i):
+        j = text.find("\n", i)
+        end = n if j == -1 else j
+        comment_spans.append((i, end))
+        return end
+
+    def skip_cmd_subst(i):
+        depth = 1
+        while i < n and depth > 0:
+            c = text[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                i = skip_single(i)
+                continue
+            if c == '"':
+                i = skip_double(i)
+                continue
+            if c == "#" and (i == 0 or text[i - 1] in word_start):
+                i = skip_comment(i)
+                continue
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            i += 1
+        return i
+
+    def skip_double(i):
+        start = i
+        i += 1
+        while i < n:
+            c = text[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                double_spans.append((start, i + 1))
+                return i + 1
+            if c == "$" and i + 1 < n and text[i + 1] == "(":
+                i = skip_cmd_subst(i + 2)
+                continue
+            i += 1
+        return n
+
+    i = 0
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            i = skip_single(i)
+            continue
+        if c == '"':
+            i = skip_double(i)
+            continue
+        if c == "#" and (i == 0 or text[i - 1] in word_start):
+            i = skip_comment(i)
+            continue
+        i += 1
+    return double_spans, comment_spans
+
+
+def double_quoted_spans(text):
+    """Return approximate double-quoted spans in a shell string."""
+    return _scan_shell(text)[0]
+
+
+def _in_span(pos, spans):
+    return any(a <= pos < b for a, b in spans)
+
+
+def _inside_span(start, end, spans):
+    return any(a < start and end <= b for a, b in spans)
+
+
+def unquoted_script_placeholders(rules):
     unquoted = []
     for name, rule in sorted(rules.items()):
         script = rule["script"]
         if not script:
             continue
-        for m in re.finditer(r"(\{config\.[^}]+\}|\{input\[[0-9]+\]\}|\{output\[[0-9]+\]\}|\{variable\}|\{contrast\})", script):
-            inside_quotes = script[: m.start()].count('"') % 2 == 1
-            if not inside_quotes:
+        spans, comments = _scan_shell(script)
+        for m in SCRIPT_PLACEHOLDER_RE.finditer(script):
+            if _in_span(m.start(), comments):
+                continue
+            if not _inside_span(m.start(), m.end(), spans):
                 unquoted.append((name, m.group(0)))
         # count_matrix's {input} list is intentionally space-joined; no raw
-        # placeholder may survive in the other script templates.
-        if "{input}" in script and name != "count_matrix":
-            unquoted.append((name, "{input}"))
+        # non-comment {input} placeholder may survive in the other scripts.
+        if name != "count_matrix":
+            for m in re.finditer(r"\{input\}", script):
+                if not _in_span(m.start(), comments):
+                    unquoted.append((name, "{input}"))
+                    break
+    return unquoted
+
+
+def check_script_quoting_static(rules):
+    # Scanner self-tests: comment placeholders are ignored; escaped quotes
+    # must not flip quote parity; genuine unquoted placeholders still flag.
+    good = {
+        "comments": {"script": 'script.R "{input[0]}" # {config.comment}'},
+        "escaped_quote_ok": {"script": 'script.R "say \\"hi\\"" "{input[0]}"'},
+        "escaped_quote_inside": {"script": 'script.R "say \\"hi {input[0]}\\""'},
+        "comment_input": {"script": "echo ok # {input}"},
+        "count_matrix": {"script": "python count-matrix.py {input}"},
+    }
+    check(
+        not unquoted_script_placeholders(good),
+        "script quoting self-test false positive: {}".format(
+            unquoted_script_placeholders(good)
+        ),
+    )
+    bad_escaped = {"r": {"script": 'script.R "say \\"hi"; {input[0]}'}}
+    check(
+        ("r", "{input[0]}") in unquoted_script_placeholders(bad_escaped),
+        "escaped-quote script placeholder was missed",
+    )
+    bad_plain = {"r": {"script": "script.R {input[0]}"}}
+    check(
+        ("r", "{input[0]}") in unquoted_script_placeholders(bad_plain),
+        "unquoted script placeholder was missed",
+    )
+    bad_input = {"r": {"script": "python x.py {input}"}}
+    check(
+        ("r", "{input}") in unquoted_script_placeholders(bad_input),
+        "raw {{input}} placeholder in non-count_matrix script was missed",
+    )
+    unquoted = unquoted_script_placeholders(rules)
     check(not unquoted, "unquoted script placeholders: {}".format(unquoted))
 
 
-def double_quoted_spans(text):
-    """Approximate double-quoted spans in a shell string (handles $(...) and quotes)."""
-    spans = []
-    i = 0
-    n = len(text)
-    state = "unquoted"
-    start = None
-    while i < n:
-        c = text[i]
-        if state == "unquoted":
-            if c == "\\":
-                i += 2
-                continue
-            if c == "'":
-                state = "single"
-                i += 1
-                continue
-            if c == '"':
-                state = "double"
-                start = i
-                i += 1
-                continue
-            if c == "#" and (i == 0 or text[i - 1] in " \t\n"):
-                j = text.find("\n", i)
-                i = n if j == -1 else j
-                continue
-        elif state == "single":
-            if c == "'":
-                state = "unquoted"
-            i += 1
-            continue
-        else:  # double quoted
-            if c == "\\":
-                i += 2
-                continue
-            if c == '"':
-                spans.append((start, i + 1))
-                state = "unquoted"
-                i += 1
-                continue
-            if c == "$" and i + 1 < n and text[i + 1] == "(":
-                depth = 1
-                i += 2
-                while i < n and depth > 0:
-                    if text[i] == "\\":
-                        i += 2
-                        continue
-                    if text[i] == "'":
-                        j = text.find("'", i + 1)
-                        i = n if j == -1 else j + 1
-                        continue
-                    if text[i] == '"':
-                        j = text.find('"', i + 1)
-                        i = n if j == -1 else j + 1
-                        continue
-                    if text[i] == "(":
-                        depth += 1
-                    elif text[i] == ")":
-                        depth -= 1
-                    i += 1
-                continue
-        i += 1
-    return spans
-
-
-def check_shell_quoting_static(rules):
+def unquoted_shell_placeholders(rules):
     """Every single-valued placeholder is double-quoted; multi/flag-list
     expansions are explicit, documented allowlist exceptions."""
     pat = re.compile(
@@ -396,16 +471,41 @@ def check_shell_quoting_static(rules):
         sh = rule["shell"]
         if not sh:
             continue
-        spans = double_quoted_spans(sh)
+        spans, comments = _scan_shell(sh)
         for m in pat.finditer(sh):
             tok = m.group(0)
-            if any(a < m.start() and m.end() <= b for a, b in spans):
+            if _in_span(m.start(), comments):
+                continue
+            if _inside_span(m.start(), m.end(), spans):
                 continue
             if tok in numeric or tok in flag_lists:
                 continue
             if (name, tok) in allowed_input_lists:
                 continue
             unquoted.append((name, tok))
+    return unquoted
+
+
+def check_shell_quoting_static(rules):
+    # Scanner self-tests: comment placeholders ignored; escaped quotes do not
+    # desynchronise quoting; unquoted placeholders still flag.
+    good = {
+        "comments": {"shell": 'echo ok # {config.comment}\n'},
+        "escaped_quote_ok": {"shell": 'echo "say \\"hi\\"" "{config.x}"\n'},
+        "escaped_quote_inside": {"shell": 'echo "say \\"hi {config.x}\\""\n'},
+    }
+    check(
+        not unquoted_shell_placeholders(good),
+        "shell quoting self-test false positive: {}".format(
+            unquoted_shell_placeholders(good)
+        ),
+    )
+    bad_escaped = {"r": {"shell": 'echo "say \\"hi"; {config.x}\n'}}
+    check(
+        ("r", "{config.x}") in unquoted_shell_placeholders(bad_escaped),
+        "escaped-quote shell placeholder was missed",
+    )
+    unquoted = unquoted_shell_placeholders(rules)
     check(not unquoted, "unquoted shell placeholders: {}".format(unquoted))
 
     # Mutation: removing the quotes on star_index inputs must be caught.
@@ -419,11 +519,7 @@ def check_shell_quoting_static(rules):
         mut_rules["star_index"]["shell"] != rules["star_index"]["shell"],
         "shell quoting mutation setup failed",
     )
-    try:
-        check_shell_quoting_static(mut_rules)
-    except CheckFailure:
-        pass
-    else:
+    if not unquoted_shell_placeholders(mut_rules):
         raise CheckFailure("unquoted star_index input mutation was not caught")
 
 

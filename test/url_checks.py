@@ -7,6 +7,10 @@ Executed with deterministic stub curl/gzip payloads (no network):
   HTTPS (annotation no longer FTP);
 - alternate species/release/build values change all three URL paths and
   capitalise the file-name species prefix;
+- exact upstream wrapper thresholds: genome filename .<release> suffix for
+  release <= 75, grch37/ branch only for GRCh37 release >= 81, annotation
+  GRCh37 release 87 filename mapping for requested > 87 while keeping the
+  release-<requested> directory (boundaries 75/76/80/81/87/88/114 covered);
 - invalid ref values fail fast before any curl call (both download rules);
   local reference overrides still bypass ref validation;
 - logs/get-genome.source and logs/get-annotation.source record the download
@@ -589,69 +593,199 @@ def check_missing_marker_refetch(src_rules):
 
 
 def check_grch37_branch(src_rules):
-    """Upstream Ensembl GRCh37 special case: grch37 archive + GTF release 87."""
+    """Exact upstream ensembl wrapper URL thresholds.
+
+    Upstream v7.2.0 ensembl-sequence:
+      branch = grch37/ only when build == GRCh37 and release >= 81;
+      filename spec = build for release > 75 else build.release.
+    Upstream v7.2.0 ensembl-annotation:
+      branch = grch37/ only when build == GRCh37 and release >= 81;
+      GRCh37 release > 87 maps the GTF filename to release 87 while the
+      directory stays release-<requested>.
+    """
     stubdir = make_stubdir()
     work = tempfile.mkdtemp(prefix="oxo-url-grch37-")
     try:
         payload = valid_fasta_gz(work, "g37.fa.gz", b">chrA\nGRCHTHIRTYSEVEN\n")
-        sh = render_ref_shell(src_rules, "get_genome", "homo_sapiens", "114", "GRCh37")
-        want_primary = (
-            "https://ftp.ensembl.org/pub/grch37/release-114/fasta/homo_sapiens/dna/"
-            "Homo_sapiens.GRCh37.dna.primary_assembly.fa.gz"
-        )
-        want_toplevel = want_primary.replace("primary_assembly", "toplevel")
-        d = os.path.join(work, "genome")
-        os.makedirs(d)
-        log = os.path.join(d, "curl.log")
-        rc, _, err = run_shell(
-            sh, d, {"STUB_CURL_PAYLOAD": payload, "STUB_CURL_LOG": log}, stubdir
-        )
-        check(rc == 0, "GRCh37 genome download path failed: " + err)
-        check(any(want_primary in ln for ln in download_lines(log)),
-              "GRCh37 genome primary URL wrong: {}".format(read_text(log)))
-        d = os.path.join(work, "genome-toplevel")
-        os.makedirs(d)
-        log = os.path.join(d, "curl.log")
-        rc, _, err = run_shell(
-            sh, d,
-            {"STUB_CURL_PAYLOAD": payload, "STUB_CURL_LOG": log, "STUB_CURL_PROBE_FAIL": "1"},
-            stubdir,
-        )
-        check(rc == 0, "GRCh37 genome toplevel fallback failed: " + err)
-        check(any(want_toplevel in ln for ln in download_lines(log)),
-              "GRCh37 genome toplevel URL wrong: {}".format(read_text(log)))
+        genome_cases = [
+            # (release, build, expected primary URL, check toplevel fallback)
+            (
+                "114", "GRCh37",
+                "https://ftp.ensembl.org/pub/grch37/release-114/fasta/homo_sapiens/dna/"
+                "Homo_sapiens.GRCh37.dna.primary_assembly.fa.gz",
+                True,
+            ),
+            (
+                "87", "GRCh37",
+                "https://ftp.ensembl.org/pub/grch37/release-87/fasta/homo_sapiens/dna/"
+                "Homo_sapiens.GRCh37.dna.primary_assembly.fa.gz",
+                False,
+            ),
+            # release 81 is the first grch37/ branch release (boundary)
+            (
+                "81", "GRCh37",
+                "https://ftp.ensembl.org/pub/grch37/release-81/fasta/homo_sapiens/dna/"
+                "Homo_sapiens.GRCh37.dna.primary_assembly.fa.gz",
+                False,
+            ),
+            # release 80 stays on /pub/release-80/ and keeps bare build name
+            (
+                "80", "GRCh37",
+                "https://ftp.ensembl.org/pub/release-80/fasta/homo_sapiens/dna/"
+                "Homo_sapiens.GRCh37.dna.primary_assembly.fa.gz",
+                False,
+            ),
+            # release 76 is above the <=75 suffix boundary but below 81
+            (
+                "76", "GRCh37",
+                "https://ftp.ensembl.org/pub/release-76/fasta/homo_sapiens/dna/"
+                "Homo_sapiens.GRCh37.dna.primary_assembly.fa.gz",
+                False,
+            ),
+            # release 75 carries the .<release> filename suffix and no branch
+            (
+                "75", "GRCh37",
+                "https://ftp.ensembl.org/pub/release-75/fasta/homo_sapiens/dna/"
+                "Homo_sapiens.GRCh37.75.dna.primary_assembly.fa.gz",
+                False,
+            ),
+            # the <=75 suffix rule applies to any build
+            (
+                "75", "GRCh38",
+                "https://ftp.ensembl.org/pub/release-75/fasta/homo_sapiens/dna/"
+                "Homo_sapiens.GRCh38.75.dna.primary_assembly.fa.gz",
+                False,
+            ),
+        ]
+        for i, (release, build, want_primary, check_toplevel) in enumerate(genome_cases):
+            sh = render_ref_shell(src_rules, "get_genome", "homo_sapiens", release, build)
+            d = os.path.join(work, "genome-%s-%s" % (build, release))
+            os.makedirs(d)
+            log = os.path.join(d, "curl.log")
+            rc, _, err = run_shell(
+                sh, d, {"STUB_CURL_PAYLOAD": payload, "STUB_CURL_LOG": log}, stubdir
+            )
+            check(
+                rc == 0,
+                "{} genome release {} download failed: {}".format(build, release, err),
+            )
+            dl = download_lines(log)
+            check(
+                len(dl) == 1 and want_primary in dl[0],
+                "{} genome release {} primary URL wrong: {}".format(
+                    build, release, read_text(log)
+                ),
+            )
+            src = read_text(os.path.join(d, "logs", "get-genome.source")).strip()
+            check(
+                src == want_primary,
+                "{} genome release {} source marker wrong: {}".format(
+                    build, release, src
+                ),
+            )
+            if check_toplevel:
+                want_toplevel = want_primary.replace("primary_assembly", "toplevel")
+                d = os.path.join(work, "genome-toplevel-%s-%s" % (build, release))
+                os.makedirs(d)
+                log = os.path.join(d, "curl.log")
+                rc, _, err = run_shell(
+                    sh,
+                    d,
+                    {
+                        "STUB_CURL_PAYLOAD": payload,
+                        "STUB_CURL_LOG": log,
+                        "STUB_CURL_PROBE_FAIL": "1",
+                    },
+                    stubdir,
+                )
+                check(
+                    rc == 0,
+                    "{} genome release {} toplevel failed: {}".format(build, release, err),
+                )
+                dl = download_lines(log)
+                check(
+                    len(dl) == 1 and want_toplevel in dl[0],
+                    "{} genome release {} toplevel URL wrong: {}".format(
+                        build, release, read_text(log)
+                    ),
+                )
 
         payload_gtf = valid_gtf_gz(work, "g37.gtf.gz")
-        want_gtf_87 = (
-            "https://ftp.ensembl.org/pub/grch37/release-87/gtf/homo_sapiens/"
-            "Homo_sapiens.GRCh37.87.gtf.gz"
-        )
-        for release, want in (("114", want_gtf_87), ("87", want_gtf_87)):
-            sh_a = render_ref_shell(src_rules, "get_annotation", "homo_sapiens", release, "GRCh37")
-            d = os.path.join(work, "annotation-" + release)
+        annotation_cases = [
+            # release > 87 keeps directory release-<requested>, filename 87
+            (
+                "114", "GRCh37",
+                "https://ftp.ensembl.org/pub/grch37/release-114/gtf/homo_sapiens/"
+                "Homo_sapiens.GRCh37.87.gtf.gz",
+            ),
+            (
+                "88", "GRCh37",
+                "https://ftp.ensembl.org/pub/grch37/release-88/gtf/homo_sapiens/"
+                "Homo_sapiens.GRCh37.87.gtf.gz",
+            ),
+            (
+                "87", "GRCh37",
+                "https://ftp.ensembl.org/pub/grch37/release-87/gtf/homo_sapiens/"
+                "Homo_sapiens.GRCh37.87.gtf.gz",
+            ),
+            (
+                "86", "GRCh37",
+                "https://ftp.ensembl.org/pub/grch37/release-86/gtf/homo_sapiens/"
+                "Homo_sapiens.GRCh37.86.gtf.gz",
+            ),
+            # release 81 is the first grch37/ branch release (boundary)
+            (
+                "81", "GRCh37",
+                "https://ftp.ensembl.org/pub/grch37/release-81/gtf/homo_sapiens/"
+                "Homo_sapiens.GRCh37.81.gtf.gz",
+            ),
+            # release 80 stays on /pub/release-80/
+            (
+                "80", "GRCh37",
+                "https://ftp.ensembl.org/pub/release-80/gtf/homo_sapiens/"
+                "Homo_sapiens.GRCh37.80.gtf.gz",
+            ),
+            # release 75: no branch, requested GTF release in filename
+            (
+                "75", "GRCh37",
+                "https://ftp.ensembl.org/pub/release-75/gtf/homo_sapiens/"
+                "Homo_sapiens.GRCh37.75.gtf.gz",
+            ),
+            # non-GRCh37 builds never use the grch37 branch or 87 mapping
+            (
+                "75", "GRCh38",
+                "https://ftp.ensembl.org/pub/release-75/gtf/homo_sapiens/"
+                "Homo_sapiens.GRCh38.75.gtf.gz",
+            ),
+        ]
+        for release, build, want in annotation_cases:
+            sh_a = render_ref_shell(
+                src_rules, "get_annotation", "homo_sapiens", release, build
+            )
+            d = os.path.join(work, "annotation-%s-%s" % (build, release))
             os.makedirs(d)
             log = os.path.join(d, "curl.log")
             rc, _, err = run_shell(
                 sh_a, d, {"STUB_CURL_PAYLOAD": payload_gtf, "STUB_CURL_LOG": log}, stubdir
             )
-            check(rc == 0, "GRCh37 annotation failed for release {}: {}".format(release, err))
-            check(any(want in ln for ln in download_lines(log)),
-                  "GRCh37 annotation release {} URL wrong: {}".format(release, read_text(log)))
-        # Release <= 87 keeps the requested annotation release.
-        want_80 = (
-            "https://ftp.ensembl.org/pub/grch37/release-80/gtf/homo_sapiens/"
-            "Homo_sapiens.GRCh37.80.gtf.gz"
-        )
-        sh_a = render_ref_shell(src_rules, "get_annotation", "homo_sapiens", "80", "GRCh37")
-        d = os.path.join(work, "annotation-80")
-        os.makedirs(d)
-        log = os.path.join(d, "curl.log")
-        rc, _, err = run_shell(
-            sh_a, d, {"STUB_CURL_PAYLOAD": payload_gtf, "STUB_CURL_LOG": log}, stubdir
-        )
-        check(rc == 0, "GRCh37 annotation release 80 failed: " + err)
-        check(any(want_80 in ln for ln in download_lines(log)),
-              "GRCh37 annotation release<=87 URL wrong: {}".format(read_text(log)))
+            check(
+                rc == 0,
+                "{} annotation release {} failed: {}".format(build, release, err),
+            )
+            dl = download_lines(log)
+            check(
+                len(dl) == 1 and want in dl[0],
+                "{} annotation release {} URL wrong: {}".format(
+                    build, release, read_text(log)
+                ),
+            )
+            src = read_text(os.path.join(d, "logs", "get-annotation.source")).strip()
+            check(
+                src == want,
+                "{} annotation release {} source marker wrong: {}".format(
+                    build, release, src
+                ),
+            )
     finally:
         cleanup(stubdir)
         cleanup(work)
@@ -672,7 +806,7 @@ def main():
             ("invalid ref values fail fast; local override bypasses", lambda: check_invalid_refs_fail_fast(src_rules)),
             ("reference source provenance markers", lambda: check_source_provenance(src_rules)),
             ("missing provenance marker refetches (genome/GTF/.part)", lambda: check_missing_marker_refetch(src_rules)),
-            ("GRCh37 Ensembl archive special case", lambda: check_grch37_branch(src_rules)),
+            ("GRCh37 exact upstream URL thresholds", lambda: check_grch37_branch(src_rules)),
             ("no ftp:// URL remains", check_no_ftp_in_workflow),
         ]
     )

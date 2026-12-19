@@ -248,17 +248,32 @@ run_init <- function(model, samples_file, tag, threads = 1, script = file.path(r
   res
 }
 
+run_init_csv <- function(vofs, base_levels, batch_effects, tag,
+                         script = file.path(root, "scripts", "deseq2-init.R")) {
+  outdir <- file.path(work, tag)
+  dir.create(outdir, showWarnings = FALSE)
+  rds <- file.path(outdir, "all.rds")
+  norm <- file.path(outdir, "normcounts.tsv")
+  log <- file.path(outdir, "init.log")
+  res <- run_r(script, c(counts_file, samples_default, rds, norm, "",
+                         vofs, base_levels, batch_effects, "1", log))
+  res$rds <- rds; res$norm <- norm; res$log <- log; res$outdir <- outdir
+  res
+}
+
 run_contrast <- function(rds, contrast_id, tag,
                          contrasts = "treatment_1",
                          cvars = "treatment_1", clevels = "treated",
                          cexprs = "", tag_dir = NULL,
-                         script = file.path(root, "scripts", "deseq2.R")) {
+                         script = file.path(root, "scripts", "deseq2.R"),
+                         vofs = "treatment_1,treatment_2",
+                         base_levels = "untreated,untreated") {
   outdir <- file.path(work, if (is.null(tag_dir)) tag else tag_dir)
   dir.create(outdir, showWarnings = FALSE)
   tab <- file.path(outdir, paste0(contrast_id, ".diffexp.tsv"))
   ma <- file.path(outdir, paste0(contrast_id, ".ma-plot.svg"))
   log <- file.path(outdir, paste0(contrast_id, ".log"))
-  res <- run_r(script, c(rds, tab, ma, "treatment_1,treatment_2", "untreated,untreated",
+  res <- run_r(script, c(rds, tab, ma, vofs, base_levels,
                          cvars, clevels, cexprs, contrasts, contrast_id, "1", log))
   res$tab <- tab; res$ma <- ma; res$log <- log; res$outdir <- outdir
   res
@@ -353,6 +368,40 @@ res <- run_r(file.path(root, "scripts", "deseq2-init.R"), c(
 ))
 check(res$status != 0, "missing base level accepted")
 check(!file.exists(file.path(outdir, "all.rds")), "outputs left after missing base level")
+
+cat("==> deseq2-init CSV list validation (trailing/leading/internal commas)\n")
+init_csv_cases <- list(
+  list(tag = "vofs-trailing", vofs = "treatment_1,treatment_2,",
+       base = "untreated,untreated", batch = "jointly_handled"),
+  list(tag = "vofs-leading", vofs = ",treatment_1,treatment_2",
+       base = "untreated,untreated", batch = "jointly_handled"),
+  list(tag = "vofs-internal", vofs = "treatment_1,,treatment_2",
+       base = "untreated,untreated", batch = "jointly_handled"),
+  list(tag = "base-trailing", vofs = "treatment_1,treatment_2",
+       base = "untreated,untreated,", batch = "jointly_handled"),
+  list(tag = "base-leading", vofs = "treatment_1,treatment_2",
+       base = ",untreated,untreated", batch = "jointly_handled"),
+  list(tag = "base-internal", vofs = "treatment_1,treatment_2",
+       base = "untreated,,untreated", batch = "jointly_handled"),
+  list(tag = "batch-trailing", vofs = "treatment_1,treatment_2",
+       base = "untreated,untreated", batch = "jointly_handled,"),
+  list(tag = "batch-leading", vofs = "treatment_1,treatment_2",
+       base = "untreated,untreated", batch = ",jointly_handled"),
+  list(tag = "batch-internal", vofs = "treatment_1,treatment_2",
+       base = "untreated,untreated", batch = "jointly_handled,,other")
+)
+for (case in init_csv_cases) {
+  r <- run_init_csv(case$vofs, case$base, case$batch, paste0("csv-", case$tag))
+  check(r$status != 0, paste("CSV list with empty entry accepted:", case$tag))
+  check(!file.exists(r$rds) && !file.exists(r$norm),
+        paste("outputs left after rejected CSV list:", case$tag))
+  check(grepl("contains an empty entry", log_text(r), fixed = TRUE),
+        paste("missing empty-entry error for:", case$tag))
+}
+# Empty diffexp_batch_effects remains the documented "no batch effects" form.
+r_nobatch <- run_init_csv("treatment_1", "untreated", "", "csv-batch-empty")
+check(r_nobatch$status == 0,
+      paste("empty batch_effects rejected:", paste(r_nobatch$output, collapse = "\n")))
 
 # stale outputs cleared on validation failure
 outdir <- file.path(work, "stale-init"); dir.create(outdir)
@@ -471,6 +520,37 @@ r_bad5 <- run_contrast(d_def$rds, "treatment_1", "c-bad5",
                        contrasts = multi_args$contrasts,
                        cexprs = "c('treatment_1','treated','untreated');;")
 check(r_bad5$status != 0, "contrast_exprs entry-count mismatch accepted")
+
+cat("==> deseq2.R CSV list validation (trailing/leading/internal commas)\n")
+contrast_csv_cases <- list(
+  list(tag = "vofs-trailing", args = list(vofs = "treatment_1,treatment_2,")),
+  list(tag = "vofs-leading", args = list(vofs = ",treatment_1,treatment_2")),
+  list(tag = "vofs-internal", args = list(vofs = "treatment_1,,treatment_2")),
+  list(tag = "base-trailing", args = list(base_levels = "untreated,untreated,")),
+  list(tag = "base-leading", args = list(base_levels = ",untreated,untreated")),
+  list(tag = "base-internal", args = list(base_levels = "untreated,,untreated")),
+  list(tag = "cvars-trailing", args = list(cvars = "treatment_1,")),
+  list(tag = "cvars-leading", args = list(cvars = ",treatment_1")),
+  list(tag = "cvars-internal", args = list(cvars = "treatment_1,,treatment_2")),
+  list(tag = "clevels-trailing", args = list(clevels = "treated,")),
+  list(tag = "clevels-leading", args = list(clevels = ",treated")),
+  list(tag = "clevels-internal", args = list(clevels = "treated,,treated")),
+  list(tag = "contrasts-trailing", args = list(contrasts = "treatment_1,")),
+  list(tag = "contrasts-leading", args = list(contrasts = ",treatment_1")),
+  list(tag = "contrasts-internal", args = list(contrasts = "treatment_1,,treatment_2"))
+)
+for (case in contrast_csv_cases) {
+  r <- do.call(
+    run_contrast,
+    c(list(rds = d_def$rds, contrast_id = "treatment_1",
+           tag = paste0("ccsv-", case$tag)), case$args)
+  )
+  check(r$status != 0, paste("deseq2 CSV list with empty entry accepted:", case$tag))
+  check(!file.exists(r$tab) && !file.exists(r$ma),
+        paste("outputs left after rejected contrast CSV list:", case$tag))
+  check(grepl("contains an empty entry", log_text(r), fixed = TRUE),
+        paste("missing empty-entry error for deseq2:", case$tag))
+}
 
 # contrast variable not in custom design
 d_omit <- run_init("~ jointly_handled + treatment_1", samples_default, "omit")
@@ -618,5 +698,16 @@ m3 <- run_contrast(d_def$rds, "treatment_2", "mut-multi",
 check(m3$status == 0, "mutated multi-contrast contrast failed unexpectedly")
 check(!any(grepl("contrast=treatment_2\\|treated\\|untreated", m3$trace)),
       "multi-contrast mutation was not observable (test would not catch it)")
+
+# Revert trailing-comma-preserving CSV parsing in deseq2-init.R
+mut4 <- file.path(work, "mut-init-csv.R")
+txt <- readLines(file.path(root, "scripts", "deseq2-init.R"))
+txt <- sub('parts <- trimws\\(split_preserving_empty\\(value, ","\\)\\)',
+           'parts <- trimws(strsplit(value, ",", fixed = TRUE)[[1]])', txt)
+writeLines(txt, mut4)
+m4 <- run_init_csv("treatment_1,treatment_2,", "untreated,untreated",
+                   "jointly_handled", "mut-csv", script = mut4)
+check(m4$status == 0,
+      "naive CSV mutation did not accept trailing comma (test would not catch it)")
 
 cat("r_stub_checks PASS\n")

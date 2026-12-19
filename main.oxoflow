@@ -30,15 +30,17 @@
 # - pca is a scatter rule over config.pca_variables (engine >= 0.17
 #   substitutes {variable} in script fields); default instances are
 #   pca_treatment_1, pca_treatment_2 and pca_jointly_handled.
-# - get_genome/get_annotation follow the upstream ensembl wrappers: the
-#   Ensembl HTTPS URLs are derived from ref_species/ref_release/ref_build
-#   (genome: /pub/release-<R>/fasta/<species>/dna/<Species>.<build>.dna.
-#   primary_assembly.fa.gz with a toplevel fallback; annotation: /pub/
-#   release-<R>/gtf/<species>/<Species>.<build>.<R>.gtf.gz, both over
-#   HTTPS on ftp.ensembl.org). Upstream GRCh37 special case is preserved:
-#   build GRCh37 uses the Ensembl GRCh37 archive (/pub/grch37/release-<R>/)
-#   and annotation release 87 when the requested release is > 87. Only the
-#   HTTPS protocol branch is ported (upstream also probes FTP).
+# - get_genome/get_annotation follow the upstream ensembl wrappers (v7.2.0)
+#   exactly: the Ensembl HTTPS URLs are derived from ref_species/ref_release/
+#   ref_build over HTTPS on ftp.ensembl.org. Genome: branch grch37/ only for
+#   GRCh37 with release >= 81; filename <Species>.<build>.dna.primary_assembly
+#   (or toplevel fallback) with a .<release> suffix when release <= 75; path
+#   /pub/<branch>release-<R>/fasta/<species>/dna/.... Annotation: branch
+#   grch37/ only for GRCh37 with release >= 81; path /pub/<branch>release-<R>/
+#   gtf/<species>/<Species>.<build>.<gtf_release>.gtf.gz, where GRCh37 maps
+#   requested releases > 87 to gtf_release=87 while keeping the requested
+#   release-<R> directory. Only the HTTPS protocol branch is ported (upstream
+#   also probes FTP).
 #
 # Ported since 2026-08-26: get_sra (SRA branch), fastp_se (single-end
 # branch, gated on single_end), bwa_index and genome_faidx (gated on
@@ -125,11 +127,24 @@ raw_dir = "test/fixtures/raw"
 #     Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz  (plus toplevel fallback)
 #   https://ftp.ensembl.org/pub/release-114/gtf/homo_sapiens/
 #     Homo_sapiens.GRCh38.114.gtf.gz
-# Build GRCh37 follows the upstream wrappers' Ensembl GRCh37 archive:
-#   https://ftp.ensembl.org/pub/grch37/release-<R>/fasta/... and
-#   .../grch37/release-87/gtf/homo_sapiens/Homo_sapiens.GRCh37.87.gtf.gz
-#   (GTF release 87 is the last GRCh37 annotation release; requested
-#   releases > 87 map to 87). Invalid values fail fast before any download.
+# Build GRCh37 follows the upstream wrappers' exact threshold rules:
+#   - grch37/ branch only when release >= 81; releases <= 80 stay under /pub/;
+#   - genome filename carries .<release> for release <= 75 (e.g. release 75:
+#     https://ftp.ensembl.org/pub/release-75/fasta/homo_sapiens/dna/
+#       Homo_sapiens.GRCh37.75.dna.primary_assembly.fa.gz), otherwise bare
+#     build (release 114: https://ftp.ensembl.org/pub/grch37/release-114/
+#       fasta/homo_sapiens/dna/Homo_sapiens.GRCh37.dna.primary_assembly.fa.gz);
+#   - annotation keeps directory release-<requested> but maps requested
+#     releases > 87 to GTF filename release 87 (release 114:
+#     https://ftp.ensembl.org/pub/grch37/release-114/gtf/homo_sapiens/
+#       Homo_sapiens.GRCh37.87.gtf.gz; release 87:
+#     https://ftp.ensembl.org/pub/grch37/release-87/gtf/homo_sapiens/
+#       Homo_sapiens.GRCh37.87.gtf.gz; release 75:
+#     https://ftp.ensembl.org/pub/release-75/gtf/homo_sapiens/
+#       Homo_sapiens.GRCh37.75.gtf.gz).
+#   Invalid values fail fast before any download. Legacy archive combinations
+#   (e.g. GRCh37 release 76-86) follow these same upstream-derived paths even
+#   where Ensembl's archive returns 404; the port does not invent mirrors.
 ref_species = "homo_sapiens"
 ref_release = "114"
 ref_build = "GRCh38"
@@ -196,7 +211,10 @@ diffexp_model = ""
 # contrast: contrast id, its variable_of_interest, its level_of_interest.
 # contrast_variables/contrast_levels must have one entry per `contrasts`
 # entry (matched by position to the contrast id); the base level comes
-# from diffexp_base_levels.
+# from diffexp_base_levels. All comma-joined list args reject leading,
+# trailing, or internal empty entries in deseq2-init.R and deseq2.R.
+# contrast_exprs (semicolon-joined) intentionally preserves an empty entry
+# to mean list-form for that contrast.
 contrasts = "treatment_1"
 contrast_variables = "treatment_1"
 contrast_levels = "treated"
@@ -328,15 +346,20 @@ else
             exit 1
         fi
         species_cap="$(printf '%s' "$species" | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')"
-        # Upstream ensembl-sequence wrapper special case: GRCh37 lives in the
-        # Ensembl GRCh37 archive (/pub/grch37/release-<R>/...).
-        if [ "$build" = "GRCh37" ]; then
-            base_url="https://ftp.ensembl.org/pub/grch37/release-${release}"
-        else
-            base_url="https://ftp.ensembl.org/pub/release-${release}"
+        # Upstream ensembl-sequence wrapper (v7.2.0) exact thresholds:
+        # grch37/ branch only for GRCh37 with release >= 81; filename gets a
+        # .<release> suffix only for release <= 75.
+        branch=""
+        if [ "$build" = "GRCh37" ] && [ "$release" -ge 81 ]; then
+            branch="grch37/"
         fi
-        primary_url="${base_url}/fasta/${species}/dna/${species_cap}.${build}.dna.primary_assembly.fa.gz"
-        toplevel_url="${base_url}/fasta/${species}/dna/${species_cap}.${build}.dna.toplevel.fa.gz"
+        spec="${build}"
+        if [ "$release" -le 75 ]; then
+            spec="${build}.${release}"
+        fi
+        base_url="https://ftp.ensembl.org/pub/${branch}release-${release}"
+        primary_url="${base_url}/fasta/${species}/dna/${species_cap}.${spec}.dna.primary_assembly.fa.gz"
+        toplevel_url="${base_url}/fasta/${species}/dna/${species_cap}.${spec}.dna.toplevel.fa.gz"
         prev_url=""
         if [ -f "$source_file" ]; then prev_url="$(cat "$source_file")"; fi
         source_matches=0
@@ -484,19 +507,21 @@ else
             exit 1
         fi
         species_cap="$(printf '%s' "$species" | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')"
-        # Upstream ensembl-annotation wrapper special case: GRCh37 uses the
-        # Ensembl GRCh37 archive and release-87 annotation for requested
-        # releases > 87 (the archive's last GTF release; no GTFs beyond 87
-        # exist under /pub/grch37/).
+        # Upstream ensembl-annotation wrapper (v7.2.0) exact thresholds:
+        # grch37/ branch only for GRCh37 with release >= 81; GRCh37 requests
+        # > 87 map the GTF filename to release 87 while keeping the requested
+        # release-<release> directory.
+        branch=""
         gtf_release="${release}"
-        if [ "$build" = "GRCh37" ] && [ "$release" -gt 87 ]; then
-            gtf_release=87
-        fi
         if [ "$build" = "GRCh37" ]; then
-            base_url="https://ftp.ensembl.org/pub/grch37/release-${gtf_release}"
-        else
-            base_url="https://ftp.ensembl.org/pub/release-${gtf_release}"
+            if [ "$release" -ge 81 ]; then
+                branch="grch37/"
+            fi
+            if [ "$release" -gt 87 ]; then
+                gtf_release=87
+            fi
         fi
+        base_url="https://ftp.ensembl.org/pub/${branch}release-${release}"
         annotation_url="${base_url}/gtf/${species}/${species_cap}.${build}.${gtf_release}.gtf.gz"
         prev_url=""
         if [ -f "$source_file" ]; then prev_url="$(cat "$source_file")"; fi
@@ -1320,7 +1345,9 @@ out="results/qc/multiqc_report.html"
 # {input} is the engine's space-separated multi-input list (a multi-value
 # placeholder cannot be double-quoted as one word); dirs is an intentional
 # word-split unique list passed to multiqc. Single-valued placeholders are
-# quoted throughout; sample/unit keys are validated upstream.
+# quoted throughout; the multi-value {input} list is intentionally split on
+# spaces (sample/unit keys come from [[sample_groups]] and config/units.tsv
+# and must be path-safe names without whitespace or shell metacharacters).
 dirs=$(for f in {input}; do dirname "$f"; done | sort -u)
 rm -f "$out"
 rc=0

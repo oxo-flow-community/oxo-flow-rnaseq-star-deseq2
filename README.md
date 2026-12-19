@@ -71,10 +71,26 @@ cd oxo-flow-rnaseq-star-deseq2
   HTTPS from `https://ftp.ensembl.org/pub/release-<release>/...`, with the
   URLs derived from `ref_species`/`ref_release`/`ref_build` (e.g.
   `mus_musculus`/`114`/`GRCm39` for mouse); invalid values fail fast. Build
-  `GRCh37` follows the upstream wrappers' Ensembl GRCh37 archive
-  (`/pub/grch37/release-<release>/...`) and maps requested annotation
-  releases > 87 to GRCh37 GTF release 87 (the last GRCh37 annotation
-  release). Set
+  `GRCh37` follows the upstream ensembl wrappers (v7.2.0) exact thresholds:
+  the `/pub/grch37/` branch is used only when `ref_release >= 81`; genome
+  filenames append `.<release>` only for `ref_release <= 75` (e.g. release
+  75 uses
+  `/pub/release-75/fasta/homo_sapiens/dna/Homo_sapiens.GRCh37.75.dna.primary_assembly.fa.gz`);
+  annotation keeps the requested `release-<ref_release>` directory while
+  mapping GRCh37 requested releases > 87 to GTF filename release 87 (e.g.
+  release 114 uses
+  `/pub/grch37/release-114/gtf/homo_sapiens/Homo_sapiens.GRCh37.87.gtf.gz`,
+  release 87 uses `.../grch37/release-87/.../Homo_sapiens.GRCh37.87.gtf.gz`,
+  release 75 uses `.../release-75/.../Homo_sapiens.GRCh37.75.gtf.gz`).
+  Legacy GRCh37 combinations (for example release 76-81) are constructed
+  with the same upstream-derived paths even where Ensembl's archive returns
+  HTTP 404; the port mirrors upstream instead of inventing alternate names.
+  Manual HTTP checks against `ftp.ensembl.org` on 2026-12-19 returned 200
+  for the default release-114 GRCh38 genome/annotation, GRCh37 release
+  114/87/75 genome+annotation paths, and 404 for the upstream-derived
+  release-80 path (Ensembl's grch37 release-80 archive has no fasta/gtf
+  tree; other legacy releases vary, e.g. release 76-81 return 404 while
+  release 82 GTF, 83/84/86 genome and 85/87+ genome+GTF are present). Set
   `biomart_species` to match when changing species (`homo_sapiens` ->
   `hsapiens`, `mus_musculus` -> `mmusculus`). `gene_2_symbol` queries
   Ensembl biomaRt by default — **network access required** for both. For
@@ -142,13 +158,20 @@ the `deseq2` scatter rule (one instance per contrast id; the parallel
 variable/level entries are matched to each contrast by position and
 `contrast_exprs` adds upstream-style string-form contrasts, one
 semicolon-joined entry per contrast or empty for all list-form).
+Comma-separated list arguments (`diffexp_variables`,
+`diffexp_base_levels`, `diffexp_batch_effects`, `contrasts`,
+`contrast_variables`, `contrast_levels`) reject leading, trailing, or
+internal empty entries in both `deseq2-init.R` and `deseq2.R`;
+`contrast_exprs` (semicolon-separated) deliberately preserves an empty
+entry to represent a list-form contrast.
 `pca_variables` drives the `pca` scatter rule (one
 `results/pca.<variable>.svg` per entry) and `pca_activate` /
 `trimming_activate` toggle the PCA and trimming rules.
 `ref_species` / `ref_release` / `ref_build` derive the Ensembl genome
-(primary-assembly + toplevel fallback) and annotation HTTPS URLs —
-defaults render the release-114 GRCh38 URLs byte-for-byte and changing them
-invalidates a previously downloaded reference. The downloaded URL is recorded
+(primary-assembly + toplevel fallback) and annotation HTTPS URLs using the
+upstream wrapper thresholds described under Reference data — defaults render
+the release-114 GRCh38 URLs byte-for-byte and changing them invalidates a
+previously downloaded reference. The downloaded URL is recorded
 in `logs/get-genome.source` / `logs/get-annotation.source`; an existing
 reference or `.part` with no provenance marker is treated as unknown and
 refetched (then stamped), and a complete `.part` is resumed without a ranged
@@ -195,8 +218,8 @@ notes per row); they appear as `skip` in the default dry-run plan.
 
 | Upstream rule | oxo-flow rule | Tool (version) | Notes |
 |---|---|---|---|
-| get_genome | `get_genome` | curl 8.14.1 (conda) + Ensembl HTTPS | ensembl-sequence wrapper: primary-assembly URL with toplevel fallback, URLs derived from `ref_species`/`ref_release`/`ref_build` (validated, file-name species capitalised; build GRCh37 uses the `/pub/grch37/release-<R>/` archive; HTTPS only, upstream also probes FTP); `logs/get-genome.source` records the source; a changed ref config, local override, or missing provenance marker refetches instead of reusing a stale output/.part (complete `.part` resumed only with matching marker); fail-closed strict shell: resumable `.part` (HTTP 416 restart on curl 7.x error and curl 8.x silent-success paths), `gzip -t` + full structural FASTA validation (trailing newline, every record header + sequence) on override/download/existing skip, temp-file + atomic mv, structurally valid existing output kept on rerun |
-| get_annotation | `get_annotation` | curl 8.14.1 (conda) + Ensembl HTTPS | ensembl-annotation wrapper, URL derived from `ref_species`/`ref_release`/`ref_build` and fetched over HTTPS (was FTP; build GRCh37 uses the `/pub/grch37/` archive and GTF release 87 for requested releases > 87), `gzip -d` logic; `logs/get-annotation.source` source tracking (changed ref config/local override/missing marker refetches; complete `.part` needs matching marker); same fail-closed validation as `get_genome` plus full structural GTF validation (trailing newline, every non-comment record exactly 9 non-empty tab-separated fields); invalid local overrides are rejected before touching an existing output |
+| get_genome | `get_genome` | curl 8.14.1 (conda) + Ensembl HTTPS | ensembl-sequence wrapper exact thresholds: primary-assembly URL with toplevel fallback, URLs derived from `ref_species`/`ref_release`/`ref_build` (validated, file-name species capitalised); `grch37/` branch only for GRCh37 with release >= 81; filename `<Species>.<build>.dna...` with `.<release>` suffix only for release <= 75; HTTPS only (upstream also probes FTP); `logs/get-genome.source` records the source; a changed ref config, local override, or missing provenance marker refetches instead of reusing a stale output/.part (complete `.part` resumed only with matching marker); fail-closed strict shell: resumable `.part` (HTTP 416 restart on curl 7.x error and curl 8.x silent-success paths), `gzip -t` + full structural FASTA validation (trailing newline, every record header + sequence) on override/download/existing skip, temp-file + atomic mv, structurally valid existing output kept on rerun |
+| get_annotation | `get_annotation` | curl 8.14.1 (conda) + Ensembl HTTPS | ensembl-annotation wrapper exact thresholds: URL derived from `ref_species`/`ref_release`/`ref_build` and fetched over HTTPS (was FTP); `grch37/` branch only for GRCh37 with release >= 81; GRCh37 requests > 87 map the GTF filename to release 87 while keeping the `release-<requested>` directory; `gzip -d` logic; `logs/get-annotation.source` source tracking (changed ref config/local override/missing marker refetches; complete `.part` needs matching marker); same fail-closed validation as `get_genome` plus full structural GTF validation (trailing newline, every non-comment record exactly 9 non-empty tab-separated fields); invalid local overrides are rejected before touching an existing output |
 | star_index | `star_index` | STAR 2.7.11b | star/index wrapper verbatim; builds into a staged per-run `mktemp -d work/star_index.*` scratch (outside the engine checkpoint state), validates the sentinel, then swaps the staged index dir into `resources/star_genome` so a failed rebuild preserves an existing good index; strict shell |
 | fastp_pe | `fastp_pe` | fastp 1.0.1 | fastp wrapper verbatim (extra + adapters + reads + trimmed + json + html ordering); upstream per-unit `fastp_adapters`/`fastp_extra` lookup() columns → per-unit `{meta.fastp_adapters}`/`{meta.fastp_extra}` from the units sheet (`config/units.tsv`), with the global `[config] fastp_adapters`/`fastp_extra` as per-unit defaults (empty column → global value, both equal upstream defaults); shell validates primary trimmed R1/R2 (non-empty valid gzip) and JSON/HTML reports (non-empty); optional unpaired/failed outputs may be 0-byte when unused (real fastp 1.0.1 opens them even when empty) and are gzip-checked when non-empty, with stale outputs cleared before the run |
 | star_align | `star_align` (+ `star_align_raw`, `star_align_se`, `star_align_se_raw`) | STAR 2.7.11b | star/align wrapper verbatim: `--outSAMtype BAM SortedByCoordinate --quantMode GeneCounts --sjdbGTFfile "<gtf>"` in the upstream extra-string order, `--readFilesCommand gunzip -c`, `--outStd BAM_SortedByCoordinate` to the BAM; STAR runs in a fresh `mktemp -d work/star_align_<sample>.*` scratch (outside the engine checkpoint state) and the ReadsPerGene/SJ/Logs/BAM outputs are validated (non-empty, BAM gzip magic, final STAR log) before being moved into `results/` with `mv -f` under `set -euo pipefail`. Upstream's one rule takes trimmed or raw, one or two reads per sample (get_fq + units.tsv); engine rules have fixed input patterns, so the port makes the 2×2 matrix explicit: PE-trimmed (default), PE-raw (`trimming_activate = false`), SE-trimmed, SE-raw — each gated so exactly one variant is active |
@@ -214,9 +237,9 @@ notes per row); they appear as `skip` in the default dry-run plan.
 | multiqc | `multiqc` | MultiQC 1.29 | multiqc wrapper verbatim: parent dirs of all inputs (incl. the junction-annotation log dir), `--no-data-dir --outdir results/qc --filename multiqc_report`; strict shell clears stale report, fails on nonzero exit, and validates a non-empty HTML report. (In upstream's `rule all` — ported, not excluded.) |
 | count_matrix | `count_matrix` | pandas 2.3.2 | count-matrix.py logic identical (strandedness column pick: 0-based pandas column 1/2/3 = STAR ReadsPerGene.out.tab file columns 2/3/4 for none/yes/reverse, sample naming, `groupby(...).sum()` collapse of technical replicates); unit→(sample, strandedness) mapping read from `config/units.tsv` instead of snakemake params; fail-closed validation (units columns/duplicate keys, input/gene ids, numeric non-negative counts), stale output cleared, staged + atomic replace |
 | gene_2_symbol | `gene_2_symbol_counts` / `gene_2_symbol_normcounts` / `gene_2_symbol_diffexp` | biomaRt 2.62.0, r-tidyverse 2.0.0 | upstream is one wildcard-generic rule over `{prefix}`; the port makes the three call sites explicit (oxo-flow has no arbitrary `{prefix}` wildcard). `{contrast}` variant scatters per contrast. **Deviation (v3.1.2 sync):** upstream PR #105 replaced the manual mirror loop with biomaRt 2.68 auto mirror selection + `version=`; the port keeps the live-verified 2.62.0 pin + WAF fallback (issues #7/#10) — see the script header. Port extension: `config.gene_symbol_map` (default empty = biomaRt unchanged) reads a local `gene_id<TAB>symbol` TSV offline, preserving the merge/empty-symbol semantics (no env change); the offline path no longer loads biomaRt/tidyverse/cli (base R only). Script validates input/gene column, clears stale output and writes atomically |
-| deseq2_init | `deseq2_init` | DESeq2 1.46.0 | deseq2-init.R logic identical (relevel base levels, batch-effect factors, default interaction model, `rowSums>1` filter, normalized counts); config values passed as CLI args. `config.samples_file` is a declared input and passed as the samples-sheet argument (previously hardcoded `config/samples.tsv`); `config.diffexp_model` is passed shell-quoted as the design-model argument (previously a literal empty string, so custom formulas never reached R). Fail-closed validation (file existence, sample-sheet columns/duplicates/sample coverage, base levels/batch effects, formula parse + variable presence), stale output clearing, staged atomic outputs |
+| deseq2_init | `deseq2_init` | DESeq2 1.46.0 | deseq2-init.R logic identical (relevel base levels, batch-effect factors, default interaction model, `rowSums>1` filter, normalized counts); config values passed as CLI args. `config.samples_file` is a declared input and passed as the samples-sheet argument (previously hardcoded `config/samples.tsv`); `config.diffexp_model` is passed shell-quoted as the design-model argument (previously a literal empty string, so custom formulas never reached R). Fail-closed validation (file existence, sample-sheet columns/duplicates/sample coverage, base levels/batch effects, formula parse + variable presence), comma-separated list args reject trailing/leading/internal empty entries (same preserving-empty splitter as deseq2.R), stale output clearing, staged atomic outputs |
 | pca | `pca` scatter over `pca_variables` (default instances `pca_treatment_1` / `pca_treatment_2` / `pca_jointly_handled`) | DESeq2 1.46.0 | plot-pca.R (`rlog(blind=FALSE)`, `plotPCA(intgroup=variable)`); one scatter rule over `config.pca_variables` entries (engine >= 0.17 substitutes `{variable}` in the script field), so changing `pca_variables` changes the generated `results/pca.<variable>.svg` rules; gated by `pca_activate`; script validates the RDS/variable, clears stale output and writes atomically |
-| deseq2 | `deseq2` | DESeq2 1.46.0, r-ashr 2.2_63 | deseq2.R logic identical (list-form contrast = vof + level + base_level, ashr `lfcShrink`, `order(padj)`, MA plot); string-form contrasts ported via `contrast_exprs` (semicolon-joined R expressions parallel to `contrasts`, e.g. `list(c('a_vs_b', ...))`, evaluated `eval(parse(text = ...))` verbatim like upstream; entries must use single-quoted R strings and no semicolons); one instance per `contrasts` entry. Multi-contrast fix: each instance resolves its `contrast_variables`/`contrast_levels` entry by its contrast-id position (previously the comma-joined lists were passed whole, breaking multi-contrast configs); validates list lengths, contrast-id membership, contrast expression evaluation, and that a list-form contrast variable is present in the fitted design formula; clears stale outputs and writes atomically |
+| deseq2 | `deseq2` | DESeq2 1.46.0, r-ashr 2.2_63 | deseq2.R logic identical (list-form contrast = vof + level + base_level, ashr `lfcShrink`, `order(padj)`, MA plot); string-form contrasts ported via `contrast_exprs` (semicolon-joined R expressions parallel to `contrasts`, e.g. `list(c('a_vs_b', ...))`, evaluated `eval(parse(text = ...))` verbatim like upstream; entries must use single-quoted R strings and no semicolons; semicolon lists preserve an empty entry for list-form contrasts, while comma lists reject trailing/leading/internal empty entries); one instance per `contrasts` entry. Multi-contrast fix: each instance resolves its `contrast_variables`/`contrast_levels` entry by its contrast-id position (previously the comma-joined lists were passed whole, breaking multi-contrast configs); validates list lengths, contrast-id membership, contrast expression evaluation, and that a list-form contrast variable is present in the fitted design formula; clears stale outputs and writes atomically |
 | bwa_index | `bwa_index` | bwa 0.7.19 | bwa/index wrapper verbatim: `-b <size/10 MB, clamped to [10, 51200]>M -p resources/genome.fasta` (the wrapper's block-size formula, replicated with `wc -c` + shell arithmetic), outputs `resources/genome.fasta.{amb,ann,bwt,pac,sa}`; strict shell stages the run in `work/bwa_index.*`, validates all five non-empty outputs and installs them atomically; gated on `bwa_index_activate` (default off — upstream `rule all` never requests it; snakemake lazy evaluation vs oxo-flow runs every rule) |
 | genome_faidx | `genome_faidx` | samtools 1.22 | `samtools faidx -o <tmp> resources/genome.fasta` → `resources/genome.fasta.fai`; strict shell stages via `-o`, validates a non-empty 5-column FAI, clears stale output and moves atomically; gated on `genome_faidx_activate` (same reasoning as bwa_index) |
 | report/ (`report/*.rst`) | captions ported | `report = "…"` | The per-rule `.rst` captions (fastp, pca, diffexp, ma) are ported as static `report` annotations on the report()-wrapped rules (`fastp_pe`, `fastp_se`, `pca` (3 default instances), `deseq2`), rendered by the engine's rule-captions report section (oxo-flow >= 0.17.0; older engines ignore the key; upstream jinja wildcards cannot be interpolated, so the fastp caption notes the composite `{sample}` = `<sample>-<unit>` in words). The workflow-level `report:` directive (`workflow.rst`) and the sphinx-based `snakemake --report` HTML book (self-contained, figures embedded, categories/subcategories/labels) are not ported |
@@ -281,9 +304,12 @@ and the pinned dry-run plan to cover:
 
 - reference URL derivation from `ref_species`/`ref_release`/`ref_build`
   (default release-114 GRCh38 + alternate species/release/build + toplevel
-  fallback + GRCh37 archive/GTF-87 special case), fail-fast invalid ref
-  values, HTTPS annotation download, and source-provenance refetch of
-  changed/missing-marker outputs and `.part` files;
+  fallback + exact upstream thresholds: release <= 75 filename suffix,
+  `grch37/` branch only for GRCh37 release >= 81, annotation GRCh37 release
+  87 filename mapping with requested release directory; boundary cases
+  75/76/80/81/86/87/88/114), fail-fast invalid ref values, HTTPS annotation
+  download, and source-provenance refetch of changed/missing-marker outputs
+  and `.part` files;
 - executed shell branches for bwa index, samtools faidx, fastp PE/SE
   (including per-unit metadata and literal-placeholder fallbacks, real fastp
   0-byte optional unpaired/failed output modeling, and a mutation reverting
@@ -299,7 +325,11 @@ and the pinned dry-run plan to cover:
   fastp per-unit values), env exact-pin/container sweep, metadata/README
   claims, and mutation self-tests that revert each fix and assert the checks
   fail;
-- script-field quoting/argv wiring with stub `Rscript`/`python`;
+- script-field quoting/argv wiring with stub `Rscript`/`python` (the static
+  quote scanner is comment-aware and handles escaped quotes; scanner
+  self-tests cover comment placeholders and escaped-quote parity, with the
+  unquoted-placeholder mutation still caught), and expansion of the `debug`
+  shell parser keeping first lines, blank lines and `  Word:` shell text;
 - real `scripts/count-matrix.py` and `scripts/gtf2bed.py` numeric/fixture
   checks when `pandas`/`gffutils` are installed (CI installs pinned
   `pandas==2.3.2`, `gffutils==0.13`);
@@ -308,7 +338,9 @@ and the pinned dry-run plan to cover:
   normalized counts, `samples_file`/`diffexp_model` result differences,
   multi-contrast indexing, string-form contrasts (including mixed
   string-form/list-form `contrast_exprs` with trailing/leading empty entries)
-  and PCA outputs.
+  and PCA outputs; comma-separated list args reject trailing/leading/internal
+  empty entries in both deseq2-init.R and deseq2.R (with a mutation reverting
+  deseq2-init's splitter to naive `strsplit` caught).
 
 CI pins the oxo-flow v0.36.1 versioned release asset with its SHA-256 and
 runs the same script. Real DESeq2/ashr numeric checks print `SKIP` on the CI

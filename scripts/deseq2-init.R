@@ -16,6 +16,8 @@
 #   vofs:         comma-joined variables_of_interest (e.g. treatment_1,treatment_2)
 #   base_levels:  comma-joined base level per variable_of_interest (same order)
 #   batch_effects: comma-joined batch effects (empty string if none)
+#   CSV lists reject leading, trailing, or internal empty entries (trailing
+#   commas are preserved as empty fields, matching scripts/deseq2.R).
 #   model:        design formula, e.g. "~condition"; empty builds the default
 #                 (additive batch effects + all vof interactions)
 args <- commandArgs(trailingOnly = TRUE)
@@ -46,13 +48,25 @@ sink(log, type = "message")
 # run must never leave a previous run's files looking current.
 unlink(c(out_rds, out_norm))
 
+split_preserving_empty <- function(value, sep) {
+  # strsplit() drops a trailing empty field; append a sentinel first so a
+  # trailing separator (e.g. "a,b,") yields an explicit empty entry. Kept in
+  # sync with scripts/deseq2.R so CSV list semantics are identical everywhere.
+  marker <- "__OXO_SPLIT_SENTINEL__"
+  while (grepl(marker, value, fixed = TRUE)) marker <- paste0(marker, "_")
+  parts <- strsplit(paste0(value, marker), sep, fixed = TRUE)[[1]]
+  n <- length(parts)
+  parts[n] <- substr(parts[n], 1, nchar(parts[n]) - nchar(marker))
+  parts
+}
+
 split_csv <- function(value, label, allow_empty = FALSE) {
   value <- trimws(value)
   if (!nzchar(value)) {
     if (allow_empty) return(character(0))
     stop(label, " must not be empty")
   }
-  parts <- trimws(strsplit(value, ",", fixed = TRUE)[[1]])
+  parts <- trimws(split_preserving_empty(value, ","))
   if (any(!nzchar(parts))) {
     stop(label, " contains an empty entry: '", value, "'")
   }
