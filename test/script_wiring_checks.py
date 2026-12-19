@@ -11,7 +11,8 @@ quoting layer without running real R/Python tools:
 - deseq2 receives the parallel contrast lists and contrast_exprs intact;
 - pca receives its scatter variable in argv/output/log paths;
 - gene2symbol/count-matrix/gtf2bed paths (including spaces) stay single args;
-- mutations reverting the samples_file/model/pca-variable fixes are caught.
+- mutations reverting the samples_file/model fixes are caught; static quoting
+  self-tests cover comment, escape, single-quote and nested $() regressions.
 """
 import json
 import os
@@ -303,54 +304,85 @@ SCRIPT_PLACEHOLDER_RE = re.compile(
 )
 
 
-def _scan_shell(text):
-    """Lex a shell string into (double_quoted_spans, comment_spans).
+def _lex_shell(text):
+    """Lex shell text into (double_spans, single_spans, comment_spans).
 
-    Handles backslash escapes (including escaped quotes), single-quoted
-    regions, nested $(...) command substitutions with their own quotes, and
-    word-initial # comments. This is a lexical approximation for static
-    placeholder checks, not a full shell parser.
+    Spans are (start, end) offsets into text. Outer double quotes do NOT
+    cover a command substitution interior: `$(...)` is lexed as its own
+    shell context because word-splitting applies inside `"$(...)"`; inner
+    double/single-quoted spans start inside the substitution, and the outer
+    double-quoted span resumes after the matching `)`. Single-quoted regions
+    skip embedded double quotes. `#` starts a comment only at a shell word
+    boundary, so `)#` after a command substitution is literal word text, not
+    a comment (matching shell grammar). This is a lexical approximation for
+    static placeholder checks, not a full shell parser.
     """
     n = len(text)
     double_spans = []
+    single_spans = []
     comment_spans = []
-    word_start = " \t\n;|&()<>"
 
-    def skip_single(i):
-        j = text.find("'", i + 1)
-        return n if j == -1 else j + 1
-
-    def skip_comment(i):
-        j = text.find("\n", i)
-        end = n if j == -1 else j
-        comment_spans.append((i, end))
-        return end
-
-    def skip_cmd_subst(i):
-        depth = 1
-        while i < n and depth > 0:
+    def lex_fragment(i, stop_on_rparen=False):
+        at_word_start = True
+        paren_depth = 0
+        while i < n:
             c = text[i]
+            if c in " \t\n":
+                at_word_start = True
+                i += 1
+                continue
             if c == "\\":
                 i += 2
+                at_word_start = False
                 continue
             if c == "'":
-                i = skip_single(i)
+                j = text.find("'", i + 1)
+                if j == -1:
+                    single_spans.append((i, n))
+                    i = n
+                else:
+                    single_spans.append((i, j + 1))
+                    i = j + 1
+                at_word_start = False
                 continue
             if c == '"':
-                i = skip_double(i)
+                i = scan_double(i)
+                at_word_start = False
                 continue
-            if c == "#" and (i == 0 or text[i - 1] in word_start):
-                i = skip_comment(i)
+            if c == "$" and i + 1 < n and text[i + 1] == "(":
+                i = lex_fragment(i + 2, stop_on_rparen=True)
+                # After an expansion the next character continues the same
+                # word; `$(cmd)#text` has a literal `#`, not a comment.
+                at_word_start = False
                 continue
-            if c == "(":
-                depth += 1
-            elif c == ")":
-                depth -= 1
+            if c == "#" and at_word_start:
+                j = text.find("\n", i)
+                end = n if j == -1 else j
+                comment_spans.append((i, end))
+                i = end
+                continue
+            if stop_on_rparen:
+                if c == "(":
+                    paren_depth += 1
+                    at_word_start = True
+                    i += 1
+                    continue
+                if c == ")":
+                    if paren_depth == 0:
+                        return i + 1
+                    paren_depth -= 1
+                    at_word_start = True
+                    i += 1
+                    continue
+            if c in ";|&<>()":
+                at_word_start = True
+            else:
+                at_word_start = False
             i += 1
         return i
 
-    def skip_double(i):
-        start = i
+    def scan_double(i):
+        seg_start = i
         i += 1
         while i < n:
             c = text[i]
@@ -358,36 +390,43 @@ def _scan_shell(text):
                 i += 2
                 continue
             if c == '"':
-                double_spans.append((start, i + 1))
-                return i + 1
+                close = i + 1
+                if seg_start < close:
+                    double_spans.append((seg_start, close))
+                return close
             if c == "$" and i + 1 < n and text[i + 1] == "(":
-                i = skip_cmd_subst(i + 2)
+                # Close the outer segment before the substitution; the
+                # interior is lexed as its own shell context and the outer
+                # double-quoted segment resumes anchored at the closing ')'.
+                if seg_start < i:
+                    double_spans.append((seg_start, i))
+                i = lex_fragment(i + 2, stop_on_rparen=True)
+                seg_start = i - 1 if i > 0 else i
                 continue
             i += 1
+        if seg_start < n:
+            double_spans.append((seg_start, n))
         return n
 
-    i = 0
-    while i < n:
-        c = text[i]
-        if c == "\\":
-            i += 2
-            continue
-        if c == "'":
-            i = skip_single(i)
-            continue
-        if c == '"':
-            i = skip_double(i)
-            continue
-        if c == "#" and (i == 0 or text[i - 1] in word_start):
-            i = skip_comment(i)
-            continue
-        i += 1
+    lex_fragment(0)
+    return double_spans, single_spans, comment_spans
+
+
+def _scan_shell(text):
+    """Return (double_quoted_spans, comment_spans) for a shell string."""
+    double_spans, _single_spans, comment_spans = _lex_shell(text)
     return double_spans, comment_spans
 
 
 def double_quoted_spans(text):
     """Return approximate double-quoted spans in a shell string."""
     return _scan_shell(text)[0]
+
+
+def _quoted_spans(text):
+    """Return quoted spans (double + single) and comment spans."""
+    double_spans, single_spans, comment_spans = _lex_shell(text)
+    return double_spans + single_spans, comment_spans
 
 
 def _in_span(pos, spans):
@@ -404,7 +443,7 @@ def unquoted_script_placeholders(rules):
         script = rule["script"]
         if not script:
             continue
-        spans, comments = _scan_shell(script)
+        spans, comments = _quoted_spans(script)
         for m in SCRIPT_PLACEHOLDER_RE.finditer(script):
             if _in_span(m.start(), comments):
                 continue
@@ -421,12 +460,25 @@ def unquoted_script_placeholders(rules):
 
 
 def check_script_quoting_static(rules):
-    # Scanner self-tests: comment placeholders are ignored; escaped quotes
-    # must not flip quote parity; genuine unquoted placeholders still flag.
+    # Scanner self-tests (reverting inner-$() handling, single-quote skipping
+    # or comment awareness fails these): comment placeholders ignored, escaped
+    # quotes don't flip parity, `"$(...)"` interiors are lexed independently,
+    # single-quoted regions (including embedded double quotes) are safe.
     good = {
         "comments": {"script": 'script.R "{input[0]}" # {config.comment}'},
         "escaped_quote_ok": {"script": 'script.R "say \\"hi\\"" "{input[0]}"'},
         "escaped_quote_inside": {"script": 'script.R "say \\"hi {input[0]}\\""'},
+        "cmd_subst_quoted": {"script": 'script.R "$(dirname "{input[0]}")"'},
+        "cmd_subst_nested_quoted": {
+            "script": 'script.R "$(echo $(echo "{input[0]}"))"'
+        },
+        "single_quoted": {"script": "script.R '{input[0]}'"},
+        "single_quote_embedded_double": {
+            "script": "script.R 'a\"b' \"{input[0]}\""
+        },
+        "comment_after_cmd_subst": {
+            "script": 'script.R "$(echo hi)" # {config.comment}'
+        },
         "comment_input": {"script": "echo ok # {input}"},
         "count_matrix": {"script": "python count-matrix.py {input}"},
     }
@@ -436,28 +488,41 @@ def check_script_quoting_static(rules):
             unquoted_script_placeholders(good)
         ),
     )
-    bad_escaped = {"r": {"script": 'script.R "say \\"hi"; {input[0]}'}}
-    check(
-        ("r", "{input[0]}") in unquoted_script_placeholders(bad_escaped),
-        "escaped-quote script placeholder was missed",
-    )
-    bad_plain = {"r": {"script": "script.R {input[0]}"}}
-    check(
-        ("r", "{input[0]}") in unquoted_script_placeholders(bad_plain),
-        "unquoted script placeholder was missed",
-    )
-    bad_input = {"r": {"script": "python x.py {input}"}}
-    check(
-        ("r", "{input}") in unquoted_script_placeholders(bad_input),
-        "raw {{input}} placeholder in non-count_matrix script was missed",
-    )
+    bad_script_cases = [
+        ("escaped-quote", 'script.R "say \\"hi"; {input[0]}', "{input[0]}"),
+        ("plain", "script.R {input[0]}", "{input[0]}"),
+        ("cmd-subst-unquoted", 'script.R "$(dirname {input[0]})"', "{input[0]}"),
+        (
+            "nested-cmd-subst-unquoted",
+            'script.R "$(echo $(echo {input[0]}))"',
+            "{input[0]}",
+        ),
+        (
+            "single-quote-embedded-double",
+            "script.R 'a\"b' {input[0]} \"z\"",
+            "{input[0]}",
+        ),
+        (
+            "hash-after-cmd-subst",
+            "script.R $(echo hi)# {input[0]}",
+            "{input[0]}",
+        ),
+        ("raw-input-list", "python x.py {input}", "{input}"),
+    ]
+    for label, script, tok in bad_script_cases:
+        got = unquoted_script_placeholders({"r": {"script": script}})
+        check(
+            ("r", tok) in got,
+            "script quoting self-test missed {}: {}".format(label, got),
+        )
     unquoted = unquoted_script_placeholders(rules)
     check(not unquoted, "unquoted script placeholders: {}".format(unquoted))
 
 
 def unquoted_shell_placeholders(rules):
-    """Every single-valued placeholder is double-quoted; multi/flag-list
-    expansions are explicit, documented allowlist exceptions."""
+    """Every single-valued placeholder is quoted (double quotes preferred;
+    single-quoted literal spans are accepted); multi/flag-list expansions are
+    explicit, documented allowlist exceptions."""
     pat = re.compile(
         r"\{(config\.[A-Za-z0-9_]+|input\[[0-9]+\]|input|output\[[0-9]+\]|"
         r"meta\.[A-Za-z0-9_]+|sample|variable|contrast|threads|"
@@ -471,7 +536,7 @@ def unquoted_shell_placeholders(rules):
         sh = rule["shell"]
         if not sh:
             continue
-        spans, comments = _scan_shell(sh)
+        spans, comments = _quoted_spans(sh)
         for m in pat.finditer(sh):
             tok = m.group(0)
             if _in_span(m.start(), comments):
@@ -488,11 +553,30 @@ def unquoted_shell_placeholders(rules):
 
 def check_shell_quoting_static(rules):
     # Scanner self-tests: comment placeholders ignored; escaped quotes do not
-    # desynchronise quoting; unquoted placeholders still flag.
+    # desynchronise quoting; outer double quotes do not cover `$(...)`
+    # interiors; single quotes skip embedded double quotes; unquoted
+    # placeholders inside command substitutions still flag.
     good = {
         "comments": {"shell": 'echo ok # {config.comment}\n'},
         "escaped_quote_ok": {"shell": 'echo "say \\"hi\\"" "{config.x}"\n'},
         "escaped_quote_inside": {"shell": 'echo "say \\"hi {config.x}\\""\n'},
+        "single_quoted_ok": {"shell": "echo '{config.x}'\n"},
+        "single_quote_embedded_double": {
+            "shell": "echo 'a\"b' \"{config.x}\"\n"
+        },
+        "cmd_subst_double_quoted": {
+            "shell": 'echo "$(dirname "{config.x}")"\n'
+        },
+        "cmd_subst_single_quoted": {
+            "shell": "echo \"$(dirname '{config.x}')\"\n"
+        },
+        "cmd_subst_outside_quoted": {
+            "shell": 'echo "$(dirname x) {config.x}"\n'
+        },
+        "nested_cmd_subst_quoted": {
+            "shell": 'echo "$(echo $(echo "{config.x}"))"\n'
+        },
+        "comment_after_cmd_subst": {"shell": "echo $(echo hi) # {config.x}\n"},
     }
     check(
         not unquoted_shell_placeholders(good),
@@ -500,11 +584,45 @@ def check_shell_quoting_static(rules):
             unquoted_shell_placeholders(good)
         ),
     )
-    bad_escaped = {"r": {"shell": 'echo "say \\"hi"; {config.x}\n'}}
+    # Explicit span regression: a command-substitution interior must not be
+    # covered by the surrounding double quote, while suffix text still is.
+    probe = 'echo "$(echo inner) outer"\n'
+    dspans, _cspans = _scan_shell(probe)
     check(
-        ("r", "{config.x}") in unquoted_shell_placeholders(bad_escaped),
-        "escaped-quote shell placeholder was missed",
+        not _inside_span(probe.index("inner"), probe.index("inner") + 5, dspans),
+        "outer double quote span wrongly covers $() interior: {}".format(dspans),
     )
+    check(
+        _inside_span(probe.index("outer"), probe.index("outer") + 5, dspans),
+        "outer double quote span lost text after $(): {}".format(dspans),
+    )
+    bad_shell_cases = [
+        ("escaped-quote", 'echo "say \\"hi"; {config.x}\n', "{config.x}"),
+        ("cmd-subst-unquoted", 'echo "$(echo {config.x})"\n', "{config.x}"),
+        ("cmd-subst-dirname-unquoted", 'echo "$(dirname {config.x})"\n', "{config.x}"),
+        (
+            "get-sra-inner-quotes-removed",
+            'echo "$(head -c 1 $tmp/{meta.sra}_1.fastq)"\n',
+            "{meta.sra}",
+        ),
+        (
+            "nested-cmd-subst-unquoted",
+            'echo "$(echo $(echo {config.x}))"\n',
+            "{config.x}",
+        ),
+        (
+            "single-quote-embedded-double",
+            "echo 'a\"b' {config.x} \"z\"\n",
+            "{config.x}",
+        ),
+        ("hash-after-cmd-subst", "echo $(echo hi)# {config.x}\n", "{config.x}"),
+    ]
+    for label, shell, tok in bad_shell_cases:
+        got = unquoted_shell_placeholders({"r": {"shell": shell}})
+        check(
+            ("r", tok) in got,
+            "shell quoting self-test missed {}: {}".format(label, got),
+        )
     unquoted = unquoted_shell_placeholders(rules)
     check(not unquoted, "unquoted shell placeholders: {}".format(unquoted))
 
@@ -523,6 +641,79 @@ def check_shell_quoting_static(rules):
         raise CheckFailure("unquoted star_index input mutation was not caught")
 
 
+SCANNER_MUTATIONS = [
+    (
+        "inner-$() handling reverted",
+        """            if c == "$" and i + 1 < n and text[i + 1] == "(":
+                # Close the outer segment before the substitution; the
+                # interior is lexed as its own shell context and the outer
+                # double-quoted segment resumes anchored at the closing ')'.
+                if seg_start < i:
+                    double_spans.append((seg_start, i))
+                i = lex_fragment(i + 2, stop_on_rparen=True)
+                seg_start = i - 1 if i > 0 else i
+                continue
+""",
+        """            if False:
+                pass
+""",
+    ),
+    (
+        "single-quote skipping reverted",
+        """            if c == "'":
+                j = text.find("'", i + 1)
+                if j == -1:
+                    single_spans.append((i, n))
+                    i = n
+                else:
+                    single_spans.append((i, j + 1))
+                    i = j + 1
+                at_word_start = False
+                continue
+""",
+        """            if c == "'":
+                i += 1
+                at_word_start = False
+                continue
+""",
+    ),
+]
+
+
+def check_scanner_mutation_reverts():
+    """Mutation self-tests for the quoting lexer.
+
+    Re-generate this module with inner-$() handling or single-quote skipping
+    reverted and assert check_shell_quoting_static's self-tests fail.
+    """
+    src_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "script_wiring_checks.py")
+    src = read_text(src_path)
+    probe_rules = {
+        "star_index": {
+            "shell": 'cmd --genomeFastaFiles "{input[0]}" --sjdbGTFfile "{input[1]}"\n'
+        }
+    }
+    for label, old, new in SCANNER_MUTATIONS:
+        mut_src = src.replace(old, new, 1)
+        check(mut_src != src, "scanner mutation setup failed: " + label)
+        ns = {
+            "__name__": "mutated_script_wiring_checks",
+            "__file__": src_path,
+        }
+        exec(compile(mut_src, "<mutated-script-wiring-checks>", "exec"), ns)
+        try:
+            ns["check_shell_quoting_static"](probe_rules)
+        except CheckFailure:
+            continue
+        raise CheckFailure("scanner mutation not caught: " + label)
+
+
+def check_shell_quoting_and_lexer_mutations(rules):
+    check_shell_quoting_static(rules)
+    check_scanner_mutation_reverts()
+
+
 def main():
     _, text = parse_source_rules()
     cfg = parse_config(text)
@@ -532,7 +723,7 @@ def main():
         run_python_checks(
             [
                 ("script fields quote all placeholder arguments", lambda: check_script_quoting_static(rules)),
-                ("shell single-value placeholders quoted (documented list exceptions)", lambda: check_shell_quoting_static(rules)),
+                ("shell single-value placeholders quoted (documented list exceptions)", lambda: check_shell_quoting_and_lexer_mutations(rules)),
                 ("deseq2_init samples_file/model argv", lambda: check_deseq2_init(rules, cfg, stubdir)),
                 ("deseq2 parallel contrast argv", lambda: check_deseq2_script(rules, cfg, stubdir)),
                 ("pca scatter variable argv", lambda: check_pca_script(rules, cfg, stubdir)),

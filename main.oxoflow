@@ -143,7 +143,7 @@ raw_dir = "test/fixtures/raw"
 #     https://ftp.ensembl.org/pub/release-75/gtf/homo_sapiens/
 #       Homo_sapiens.GRCh37.75.gtf.gz).
 #   Invalid values fail fast before any download. Legacy archive combinations
-#   (e.g. GRCh37 release 76-86) follow these same upstream-derived paths even
+#   (e.g. GRCh37 release 76-81) follow these same upstream-derived paths even
 #   where Ensembl's archive returns 404; the port does not invent mirrors.
 ref_species = "homo_sapiens"
 ref_release = "114"

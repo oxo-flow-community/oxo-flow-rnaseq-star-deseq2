@@ -326,10 +326,15 @@ and the pinned dry-run plan to cover:
   claims, and mutation self-tests that revert each fix and assert the checks
   fail;
 - script-field quoting/argv wiring with stub `Rscript`/`python` (the static
-  quote scanner is comment-aware and handles escaped quotes; scanner
-  self-tests cover comment placeholders and escaped-quote parity, with the
-  unquoted-placeholder mutation still caught), and expansion of the `debug`
-  shell parser keeping first lines, blank lines and `  Word:` shell text;
+  quote scanner is comment-aware, handles escaped quotes and single-quoted
+  regions, accepts double- or single-quoted placeholder spans, and lexes
+  `$(...)` as its own shell context so outer double quotes do not cover the
+  substitution interior; self-tests cover unquoted/quoted placeholders inside
+  `$()`, nested `$()`, `)#` literal text, comments after `$()`, escaped and
+  single quotes with embedded double quotes, with mutation self-tests
+  reverting inner-`$()` handling or single-quote skipping caught), and
+  expansion of the `debug` shell parser keeping first lines, blank lines and
+  `  Word:` shell text;
 - real `scripts/count-matrix.py` and `scripts/gtf2bed.py` numeric/fixture
   checks when `pandas`/`gffutils` are installed (CI installs pinned
   `pandas==2.3.2`, `gffutils==0.13`);

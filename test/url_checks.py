@@ -10,7 +10,8 @@ Executed with deterministic stub curl/gzip payloads (no network):
 - exact upstream wrapper thresholds: genome filename .<release> suffix for
   release <= 75, grch37/ branch only for GRCh37 release >= 81, annotation
   GRCh37 release 87 filename mapping for requested > 87 while keeping the
-  release-<requested> directory (boundaries 75/76/80/81/87/88/114 covered);
+  release-<requested> directory (both rules: 75/80/81/87/114; genome-only:
+  76; annotation-only: 86/88; plus non-GRCh37 build at release 75);
 - invalid ref values fail fast before any curl call (both download rules);
   local reference overrides still bypass ref validation;
 - logs/get-genome.source and logs/get-annotation.source record the download
