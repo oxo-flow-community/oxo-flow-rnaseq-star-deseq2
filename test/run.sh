@@ -27,8 +27,10 @@ grep -Eq "would execute|To execute:" "$TMP/dryrun.txt"
 echo "==> debug: expanded commands contain no literal {placeholders}"
 "$OXO" debug main.oxoflow > "$TMP/debug.txt" 2>&1
 # Only shell bodies are expanded commands; rule Description text may
-# legitimately mention placeholder names as documentation.
-awk '/^  Shell \(expanded\):/{inshell=1; next} /^  [A-Za-z].*:/{inshell=0} inshell{print}' \
+# legitimately mention placeholder names as documentation. Use the shared
+# test parser (keeps the first shell line on the marker line and does not
+# truncate on blank lines or shell text shaped like "  Word: value").
+PYTHONPATH=test "$PYTHON" -c 'import sys; from offline_checks import parse_debug_shells; shells = parse_debug_shells(sys.argv[1]); sys.stdout.write("\n".join(shells.values()))' \
     "$TMP/debug.txt" > "$TMP/debug-shells.txt"
 if [ ! -s "$TMP/debug-shells.txt" ]; then
     echo "no expanded shell sections found in debug output"; exit 1

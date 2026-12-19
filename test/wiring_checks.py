@@ -154,16 +154,39 @@ def assert_ref_wiring(text):
         check('build" = "GRCh37"' in sh, "{} lacks GRCh37 special case".format(rule))
         if rule == "get_genome":
             check(
-                'base_url="https://ftp.ensembl.org/pub/grch37/release-${release}"' in sh,
-                "get_genome lacks GRCh37 archive base URL",
+                'if [ "$build" = "GRCh37" ] && [ "$release" -ge 81 ]; then' in sh
+                and 'branch="grch37/"' in sh,
+                "get_genome lacks exact release >= 81 GRCh37 branch threshold",
+            )
+            check(
+                'base_url="https://ftp.ensembl.org/pub/${branch}release-${release}"' in sh,
+                "get_genome lacks derived branch/release base URL",
+            )
+            check(
+                'spec="${build}"' in sh
+                and 'if [ "$release" -le 75 ]; then' in sh
+                and 'spec="${build}.${release}"' in sh,
+                "get_genome lacks exact release <= 75 filename suffix rule",
             )
         else:
             check(
-                'base_url="https://ftp.ensembl.org/pub/grch37/release-${gtf_release}"' in sh,
-                "get_annotation lacks GRCh37 archive base URL",
+                'if [ "$build" = "GRCh37" ]; then' in sh
+                and 'if [ "$release" -ge 81 ]; then' in sh
+                and 'branch="grch37/"' in sh,
+                "get_annotation lacks exact release >= 81 GRCh37 branch threshold",
             )
-            check("gtf_release=87" in sh and '[ "$release" -gt 87 ]' in sh,
-                  "get_annotation lacks GRCh37 GTF release-87 mapping")
+            check(
+                'base_url="https://ftp.ensembl.org/pub/${branch}release-${release}"' in sh,
+                "get_annotation lacks derived branch/release base URL",
+            )
+            check(
+                "release-${gtf_release}" not in sh,
+                "get_annotation must keep release-${release} in the URL directory",
+            )
+            check(
+                "gtf_release=87" in sh and '[ "$release" -gt 87 ]' in sh,
+                "get_annotation lacks GRCh37 GTF release-87 mapping",
+            )
         check("source_file=" in sh, "{} shell lacks download source provenance marker".format(rule))
         check("invalid ref_" in sh, "{} shell lacks fail-fast ref_* validation".format(rule))
 
@@ -173,8 +196,8 @@ def assert_annotation_https(text):
     sh = rules["get_annotation"]["shell"]
     check("ftp://" not in sh, "get_annotation shell contains ftp://")
     check(
-        'base_url="https://ftp.ensembl.org/pub/release-${gtf_release}"' in sh
-        and 'base_url="https://ftp.ensembl.org/pub/grch37/release-${gtf_release}"' in sh,
+        'base_url="https://ftp.ensembl.org/pub/${branch}release-${release}"' in sh
+        and 'branch="grch37/"' in sh,
         "get_annotation does not derive HTTPS Ensembl (GRCh38/GRCh37) URLs",
     )
 
@@ -545,7 +568,7 @@ def check_mutations():
 
     # 4. hardcoded reference URL
     mut = text.replace(
-        'base_url="https://ftp.ensembl.org/pub/release-${release}"',
+        'base_url="https://ftp.ensembl.org/pub/${branch}release-${release}"',
         'base_url="https://ftp.ensembl.org/pub/release-114" # hardcoded',
         1,
     )
@@ -555,8 +578,8 @@ def check_mutations():
     # 5. annotation URL back to FTP
     idx = text.index('name = "get_annotation"')
     mut = text[:idx] + text[idx:].replace(
-        'base_url="https://ftp.ensembl.org/pub/release-${gtf_release}"',
-        'base_url="ftp://ftp.ensembl.org/pub/release-${gtf_release}"',
+        'base_url="https://ftp.ensembl.org/pub/${branch}release-${release}"',
+        'base_url="ftp://ftp.ensembl.org/pub/${branch}release-${release}"',
         1,
     )
     check(mut != text, "mutation setup failed: annotation ftp")
@@ -584,15 +607,41 @@ def check_mutations():
     env_texts["envs/curl.yaml"] = env_texts["envs/curl.yaml"].replace("curl =8.14.1", "curl")
     expect_failure("unpinned env dependency", assert_env_pins, env_texts)
 
-    # 8b. remove GRCh37 archive special case
+    # 8b. GRCh37 genome branch threshold reverted (>= 81 -> all GRCh37)
     idx_g = text.index('name = "get_genome"')
     idx_next = text.index('[[rules]]', idx_g)
     blk = text[idx_g:idx_next]
-    mut_blk = blk.replace('base_url="https://ftp.ensembl.org/pub/grch37/release-${release}"',
-                          'base_url="https://ftp.ensembl.org/pub/release-${release}"', 1)
-    check(mut_blk != blk, "mutation setup failed: GRCh37 branch")
+    mut_blk = blk.replace(
+        'if [ "$build" = "GRCh37" ] && [ "$release" -ge 81 ]; then',
+        'if [ "$build" = "GRCh37" ]; then',
+        1,
+    )
+    check(mut_blk != blk, "mutation setup failed: GRCh37 branch threshold")
     mut = text[:idx_g] + mut_blk + text[idx_next:]
-    expect_failure("GRCh37 archive branch removed", assert_ref_wiring, mut)
+    expect_failure("GRCh37 genome branch threshold reverted", assert_ref_wiring, mut)
+
+    # 8c. genome release <= 75 filename suffix threshold reverted
+    mut_blk = blk.replace(
+        'if [ "$release" -le 75 ]; then',
+        'if [ "$release" -lt 75 ]; then',
+        1,
+    )
+    check(mut_blk != blk, "mutation setup failed: release <= 75 threshold")
+    mut = text[:idx_g] + mut_blk + text[idx_next:]
+    expect_failure("genome release <= 75 suffix threshold reverted", assert_ref_wiring, mut)
+
+    # 8d. annotation directory reverted to the mapped gtf_release
+    idx_a = text.index('name = "get_annotation"')
+    idx_next_a = text.index('[[rules]]', idx_a)
+    blk_a = text[idx_a:idx_next_a]
+    mut_blk_a = blk_a.replace(
+        'base_url="https://ftp.ensembl.org/pub/${branch}release-${release}"',
+        'base_url="https://ftp.ensembl.org/pub/${branch}release-${gtf_release}"',
+        1,
+    )
+    check(mut_blk_a != blk_a, "mutation setup failed: annotation directory release")
+    mut = text[:idx_a] + mut_blk_a + text[idx_next_a:]
+    expect_failure("annotation directory mapped to gtf_release", assert_ref_wiring, mut)
 
     # 9. multi-contrast indexing reverted in deseq2.R
     d2_path = os.path.join(ROOT, "scripts", "deseq2.R")
@@ -622,7 +671,7 @@ def main():
             ("metadata/README claims match reality", assert_metadata_and_docs),
             ("dry-run gate matrix + config overrides", check_gate_matrix),
             ("metadata-driven get_sra/fastp workflow", check_metadata_workflow),
-            ("mutation self-tests (10 reverts caught)", check_mutations),
+            ("mutation self-tests (12 reverts caught)", check_mutations),
         ]
     )
 
