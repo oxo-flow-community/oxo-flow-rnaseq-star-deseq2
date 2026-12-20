@@ -2,9 +2,12 @@
 # Acceptance test suite for the oxo-flow-rnaseq-star-deseq2 port.
 # Usage: ./test/run.sh            (uses ./main.oxoflow)
 # Local: OXO=/path/to/oxo-flow PYTHON=python3 RSCRIPT=Rscript ./test/run.sh
-# Optional: PYTHON needs pandas/gffutils for the Python-script checks; R
-# script stub checks run with base R only, while real DESeq2/ashr numeric
-# checks run only when those packages are available (otherwise SKIP).
+# Optional: PYTHON must have pandas (pinned 2.3.2 in envs/pandas.yaml and
+# CI; count-matrix also supports pandas 3) and gffutils for the Python-script
+# checks; R script stub checks run with base R only, while real DESeq2/ashr
+# numeric checks run only when those packages are available (otherwise
+# SKIP). Set STAR=/path/to/STAR to run the optional real tiny-profile STAR
+# index check; it SKIPs when STAR is absent (e.g. on CI).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OXO=${OXO:-oxo-flow}
@@ -53,6 +56,9 @@ echo "==> RSeQC/MultiQC stub checks"
 
 echo "==> config wiring, gate matrix, env pins, mutations"
 "$PYTHON" test/wiring_checks.py
+
+echo "==> tiny-fixture profile + STAR index checks"
+"$PYTHON" test/tiny_fixture_checks.py
 
 echo "==> script-field quoting/argument wiring"
 "$PYTHON" test/script_wiring_checks.py

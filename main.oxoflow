@@ -96,6 +96,11 @@ author = "oxo-flow-community"
 # engines {meta.*} is inert — the fastp rules then use the global config
 # defaults and get_sra stays gated off (keep sra_accessions empty).
 metadata_file = "config/units.tsv"
+# Profiles under profiles/<name>.toml override [config] defaults (the
+# engine's default "fill" mode cannot replace keys main.oxoflow declares).
+# profiles/tiny.toml points at the committed fixtures and sets the STAR
+# tiny-genome SA index size; run it with `--profile tiny`.
+profile_mode = "override"
 
 [config]
 # Sample sheet (TSV: sample_name, condition, ...; required columns:
@@ -151,7 +156,9 @@ ref_build = "GRCh38"
 # Local reference overrides: set to a local FASTA/GTF to skip the Ensembl
 # download entirely (offline machines, tiny test runs). Empty = download
 # (the upstream-faithful default). A tiny synthetic kit ships at
-# test/fixtures/reference/ with matching reads in raw-synthetic/.
+# test/fixtures/reference/ with matching reads in test/fixtures/raw/;
+# `--profile tiny` sets both overrides, the fixture symbol map, and the
+# tiny-genome STAR SA index setting below.
 genome_fasta = ""
 annotation_gtf = ""
 # Trimming (upstream: trimming.activate). With trimming off, the port's
@@ -228,6 +235,10 @@ contrast_levels = "treated"
 # entry.
 contrast_exprs = ""
 # STAR extra params (upstream: params.star.index / params.star.align).
+# For a small local reference, set --genomeSAindexNbases per STAR's rule
+# min(14, log2(genome_length)/2 - 1); the 320 kb fixture genome needs 8
+# (profiles/tiny.toml). With the default 14 STAR warns that the SA index
+# is too large and writes a ~1.5 GB SAindex for the fixture genome.
 star_index_extra = ""
 star_align_extra = ""
 # biomaRt species dataset suffix (upstream get_bioc_species_name() derives
@@ -604,9 +615,11 @@ input = ["resources/genome.fasta", "resources/genome.gtf"]
 # without genomeParameters.txt, the dir-exists check skipped the rebuild,
 # and star_align died with STAR's FATAL ERROR). STAR builds the index in a
 # fresh mktemp dir under work/ (outside the engine checkpoint state), the
-# staged sentinel is validated, and only then is the old resources/star_genome
-# swapped out for the staged directory; a mktemp/STAR failure never removes
-# or invalidates an existing good index. Scratch is removed by an EXIT trap.
+# staged index's core files (genomeParameters.txt, Genome, SA, SAindex,
+# chrNameLength.txt, sjdbInfo.txt) are validated non-empty, and only then is
+# the old resources/star_genome swapped out for the staged directory; a
+# mktemp/STAR failure never removes or invalidates an existing good index.
+# Scratch is removed by an EXIT trap.
 output = ["resources/star_genome/genomeParameters.txt"]
 shell = """
 set -euo pipefail
@@ -616,10 +629,12 @@ trap 'rm -rf "$scratch"' EXIT
 stage="$scratch/star_genome"
 mkdir -p "$stage"
 STAR --runThreadN {threads} --runMode genomeGenerate --genomeFastaFiles "{input[0]}" --sjdbGTFfile "{input[1]}" {config.star_index_extra} --outTmpDir "$scratch/STARtmp" --genomeDir "$stage" >> logs/star_index_genome.log 2>&1
-if [ ! -s "$stage/genomeParameters.txt" ]; then
-    echo "ERROR: STAR genomeGenerate produced no genomeParameters.txt sentinel" >&2
-    exit 1
-fi
+for f in genomeParameters.txt Genome SA SAindex chrNameLength.txt sjdbInfo.txt; do
+    if [ ! -s "$stage/$f" ]; then
+        echo "ERROR: STAR genomeGenerate produced no non-empty $f in the staged index" >&2
+        exit 1
+    fi
+done
 new=resources/star_genome.new.$$
 old=resources/star_genome.old.$$
 rm -rf "$new" "$old"

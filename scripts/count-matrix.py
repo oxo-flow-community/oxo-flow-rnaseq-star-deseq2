@@ -130,8 +130,10 @@ for f in tabs:
 
 matrix = pd.concat(counts, axis=1)
 matrix.index.name = "gene"
-# collapse technical replicates
-matrix = matrix.groupby(matrix.columns, axis=1, sort=False).sum()
+# Collapse technical replicates. DataFrame.groupby(..., axis=1) was removed
+# in pandas 3, so transpose and group the sample-label index instead; this
+# is equivalent on pandas 2 and 3 and sort=False keeps first-seen order.
+matrix = matrix.T.groupby(level=0, sort=False).sum().T
 if matrix.empty or matrix.shape[0] == 0 or matrix.shape[1] == 0:
     raise ValueError("count matrix is empty")
 
