@@ -180,8 +180,16 @@ if mode == "genomeGenerate":
         sys.exit(1)
     if os.environ.get("STUB_STAR_GENOME_NOSENTINEL") == "1":
         sys.exit(0)
-    open(os.path.join(genome_dir, "genomeParameters.txt"), "w").write("genomeParameters version 2.7.11b\\n")
+    open(os.path.join(genome_dir, "genomeParameters.txt"), "w").write(
+        "genomeParameters version 2.7.11b\\ngenomeSAindexNbases\\t14\\n"
+    )
+    if os.environ.get("STUB_STAR_GENOME_PARTIAL") == "1":
+        sys.exit(0)
     open(os.path.join(genome_dir, "SA"), "w").write("indexed\\n")
+    open(os.path.join(genome_dir, "Genome"), "w").write("genome\\n")
+    open(os.path.join(genome_dir, "SAindex"), "w").write("saindex\\n")
+    open(os.path.join(genome_dir, "chrNameLength.txt"), "w").write("chrA\\t320000\\t0\\n")
+    open(os.path.join(genome_dir, "sjdbInfo.txt"), "w").write("sjdb\\n")
     sys.exit(0)
 if os.environ.get("STUB_STAR_NO_READS") != "1" and len(reads) not in (1, 2):
     sys.stderr.write("stub STAR: expected 1 or 2 read files, got %r\\n" % reads)

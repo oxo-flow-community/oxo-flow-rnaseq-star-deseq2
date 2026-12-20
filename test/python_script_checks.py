@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Executed checks for the Python scripts (count-matrix.py, gtf2bed.py).
 
-Uses the interpreter in $PYTHON (default: current Python). When pandas or
-gffutils is unavailable the corresponding block prints SKIP; CI installs
-pinned pandas==2.3.2 and gffutils==0.13 so both blocks execute.
+Uses the interpreter in $PYTHON (default: current Python). The count-matrix
+checks require pandas in $PYTHON: the workflow pins pandas 2.3.2 in
+envs/pandas.yaml and CI installs pandas==2.3.2, while the script's
+technical-replicate collapse is also regression-tested for pandas 3
+(which removed DataFrame.groupby(axis=...)). When pandas or gffutils is
+unavailable the corresponding block prints SKIP; CI installs pinned
+pandas==2.3.2 and gffutils==0.13 so both blocks execute.
 """
+import ast
 import os
 import subprocess
 import sys
@@ -13,6 +18,9 @@ import tempfile
 from testlib import ROOT, CheckFailure, check, cleanup, read_text, run_python_checks
 
 PYTHON = os.environ.get("PYTHON", sys.executable)
+COUNT_MATRIX = os.path.join(ROOT, "scripts", "count-matrix.py")
+NEW_GROUPBY = "matrix = matrix.T.groupby(level=0, sort=False).sum().T"
+OLD_GROUPBY = "matrix = matrix.groupby(matrix.columns, axis=1, sort=False).sum()"
 
 
 def have_module(name):
@@ -76,6 +84,9 @@ def check_count_matrix():
             p = os.path.join(work, "star", unit, "ReadsPerGene.out.tab")
             write_reads_per_gene(p, rows)
             tabs.append(p)
+        # Feed A-lane1 and A-lane2 non-adjacently so collapse must preserve
+        # first-seen sample order (A, B, C, D), not just merge neighbours.
+        tabs = [tabs[0], tabs[2], tabs[1], tabs[3], tabs[4]]
 
         out = os.path.join(work, "all.tsv")
         log = os.path.join(work, "logs", "count.log")
@@ -150,6 +161,100 @@ def check_count_matrix():
         cleanup(work)
 
 
+def assert_count_matrix_no_groupby_axis(source):
+    tree = ast.parse(source)
+    offenders = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "groupby"
+            and any(kw.arg == "axis" for kw in node.keywords)
+        ):
+            offenders.append(node.lineno)
+    check(
+        not offenders,
+        "count-matrix.py uses groupby(axis=...), removed in pandas 3 "
+        "(line(s) {})".format(offenders),
+    )
+    check(
+        NEW_GROUPBY in source,
+        "count-matrix.py must collapse technical replicates via transpose "
+        "groupby (pandas 2/3 compatible)",
+    )
+
+
+def check_count_matrix_pandas_compat():
+    src = read_text(COUNT_MATRIX)
+    assert_count_matrix_no_groupby_axis(src)
+    # Mutation: revert the collapse to the pre-fix pandas-2-only call. The
+    # static guard must reject it on every interpreter, and on pandas >= 3
+    # the reverted script itself must fail at runtime.
+    check(NEW_GROUPBY in src, "mutation setup failed: transpose groupby line missing")
+    old_src = src.replace(NEW_GROUPBY, OLD_GROUPBY, 1)
+    check(old_src != src, "mutation setup failed: old groupby replacement")
+    try:
+        assert_count_matrix_no_groupby_axis(old_src)
+    except CheckFailure:
+        pass
+    else:
+        raise CheckFailure("pandas-3 groupby-axis guard missed reverted old logic")
+    if not have_module("pandas"):
+        return
+    work = tempfile.mkdtemp(prefix="oxo-cm-pandas3-")
+    try:
+        units = os.path.join(work, "units.tsv")
+        with open(units, "w", encoding="utf-8") as fh:
+            fh.write(
+                "unit_key\tsample_name\tunit_name\tfq1\tfq2\tsra\t"
+                "fastp_adapters\tfastp_extra\tstrandedness\n"
+            )
+            fh.write("A-lane1\tA\tlane1\t\t\t\t\t\tyes\n")
+        tab = os.path.join(work, "star", "A-lane1", "ReadsPerGene.out.tab")
+        write_reads_per_gene(tab, [("g1", [10, 11, 12])])
+        old_script = os.path.join(work, "count-matrix-old.py")
+        with open(old_script, "w", encoding="utf-8") as fh:
+            fh.write(old_src)
+        out = os.path.join(work, "all.tsv")
+        log = os.path.join(work, "logs", "count.log")
+        p = subprocess.run(
+            [PYTHON, old_script, units, out, tab, log],
+            cwd=work,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        ver = subprocess.run(
+            [PYTHON, "-c", "import pandas as pd; print(pd.__version__)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        check(ver.returncode == 0, "could not query pandas version: " + ver.stderr)
+        major = int(ver.stdout.strip().split(".")[0])
+        if major >= 3:
+            check(
+                p.returncode != 0,
+                "pre-fix groupby(axis=1) unexpectedly succeeded under pandas "
+                + ver.stdout.strip(),
+            )
+            log_text = read_text(log) if os.path.exists(log) else ""
+            check(
+                "axis" in log_text or "axis" in p.stderr,
+                "pandas 3 old-logic failure did not report the axis argument: "
+                + log_text[-500:]
+                + p.stderr[-500:],
+            )
+        else:
+            check(
+                p.returncode == 0,
+                "pre-fix groupby(axis=1) failed under pandas {} (mutation setup "
+                "unexpected): {}".format(ver.stdout.strip(), p.stderr[-500:]),
+            )
+    finally:
+        cleanup(work)
+
+
 def check_gtf2bed():
     if not have_module("gffutils"):
         print("SKIP: gtf2bed.py checks (gffutils not installed in %s)" % PYTHON)
@@ -205,6 +310,7 @@ def main():
     run_python_checks(
         [
             ("count-matrix.py numeric strandedness/collapse + fail-closed", check_count_matrix),
+            ("count-matrix.py pandas 2/3 groupby compatibility + mutation", check_count_matrix_pandas_compat),
             ("gtf2bed.py fixture BED12/-strand ordering + fail-closed", check_gtf2bed),
         ]
     )

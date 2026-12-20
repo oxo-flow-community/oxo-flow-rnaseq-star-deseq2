@@ -123,6 +123,8 @@ cd oxo-flow-rnaseq-star-deseq2
 oxo-flow dry-run main.oxoflow
 # 4. run (downloads the Ensembl reference, then aligns and analyzes)
 oxo-flow run main.oxoflow -j 8
+# 4b. offline end-to-end run on the committed tiny fixtures:
+oxo-flow run main.oxoflow --profile tiny
 # 5. run a subset (e.g. just the final DESeq2 contrast)
 oxo-flow run main.oxoflow -t deseq2 --samples first:2
 ```
@@ -278,6 +280,15 @@ files). That kit also includes the synthetic offline symbol map
 `test/fixtures/reference/gene_symbol_map.tsv` (`g1`–`g400` →
 `SYN1`–`SYN400`, not real gene symbols) for `gene_symbol_map =
 "test/fixtures/reference/gene_symbol_map.tsv"`.
+The shipped `profiles/tiny.toml` profile sets those fixture paths
+(`raw_dir`, `genome_fasta`, `annotation_gtf`, `gene_symbol_map`) and makes
+the tiny-genome STAR index sizing explicit:
+`star_index_extra = "--genomeSAindexNbases 8"` (STAR's recommended
+`min(14, log2(320000)/2 - 1) = 8`). Run `oxo-flow run main.oxoflow
+--profile tiny` (or `dry-run --profile tiny`) for the offline fixture
+workflow; without the override STAR's default 14 warns that the 320 kb
+genome is too short and writes a ~1.5 GB `SAindex`, while 8 writes ~373 KB.
+The default `star_index_extra = ""` is unchanged for real genomes.
 Upstream demo-data FASTQ paths (`A.1.fq.gz` etc.) were renamed to this
 convention — data-path substitution only. `config/units.tsv` keeps the
 upstream columns (`sample_name`, `unit_name`, `fq1`, `fq2`, `sra`,
@@ -325,6 +336,18 @@ and the pinned dry-run plan to cover:
   fastp per-unit values), env exact-pin/container sweep, metadata/README
   claims, and mutation self-tests that revert each fix and assert the checks
   fail;
+- the tiny-fixture profile (`profiles/tiny.toml`) via dry-run:
+  `profile_mode = "override"`, local reference overrides, and
+  `--genomeSAindexNbases 8`; a mutation removing `profile_mode` shows the
+  overrides disappear under the default fill mode. The `star_index` rule
+  validates all core generated index files
+  (`genomeParameters.txt`, `Genome`, `SA`, `SAindex`, `chrNameLength.txt`,
+  `sjdbInfo.txt`) with stub partial-index and old-sentinel-only mutation
+  cases. When a real `STAR` binary is available (`STAR=/path/to/STAR` or on
+  `PATH`), the tiny profile executes get_genome/get_annotation/star_index
+  and asserts the generated index files, `genomeSAindexNbases 8`, and a
+  small `SAindex`; otherwise that block prints `SKIP` (CI has no STAR
+  binary);
 - script-field quoting/argv wiring with stub `Rscript`/`python` (the static
   quote scanner is comment-aware, handles escaped quotes and single-quoted
   regions, accepts double- or single-quoted placeholder spans, and lexes
@@ -336,8 +359,15 @@ and the pinned dry-run plan to cover:
   expansion of the `debug` shell parser keeping first lines, blank lines and
   `  Word:` shell text;
 - real `scripts/count-matrix.py` and `scripts/gtf2bed.py` numeric/fixture
-  checks when `pandas`/`gffutils` are installed (CI installs pinned
-  `pandas==2.3.2`, `gffutils==0.13`);
+  checks. The interpreter in `$PYTHON` must provide `pandas` for the
+  count-matrix block (the workflow pin is `pandas=2.3.2` in
+  `envs/pandas.yaml`; CI installs `pandas==2.3.2`) and `gffutils` for
+  gtf2bed (`gffutils==0.13` in CI). The technical-replicate collapse avoids
+  the pandas-3-removed `DataFrame.groupby(axis=...)` API: checks cover a
+  non-adjacent replicate unit order, a static guard against `groupby(axis=)`
+  with a reverted-logic mutation, and a runtime mutation asserting the old
+  call fails under pandas 3 while the transpose
+  `groupby(level=0, sort=False)` works on both pandas 2 and 3;
 - R script branch checks using deterministic stub packages (base R only) and,
   when real `DESeq2`/`ashr` are available, real numeric DESeq2 checks of
   normalized counts, `samples_file`/`diffexp_model` result differences,
@@ -348,8 +378,10 @@ and the pinned dry-run plan to cover:
   deseq2-init's splitter to naive `strsplit` caught).
 
 CI pins the oxo-flow v0.36.1 versioned release asset with its SHA-256 and
-runs the same script. Real DESeq2/ashr numeric checks print `SKIP` on the CI
-runner (only base R is installed there); everything else executes.
+runs the same script with `PYTHON` providing the pinned `pandas==2.3.2` and
+`gffutils==0.13`. Real DESeq2/ashr numeric checks and the real-STAR
+tiny-profile block print `SKIP` on the CI runner (only base R is installed
+and STAR is not in CI); everything else executes.
 
 ## License
 

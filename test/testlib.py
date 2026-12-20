@@ -70,11 +70,14 @@ def run_oxo(args, cwd=ROOT, env=None):
     )
 
 
-def dry_run_json(config_args=None, samples="first:1", workflow=None, cwd=ROOT):
+def dry_run_json(config_args=None, samples="first:1", workflow=None, cwd=ROOT,
+                 profile=None):
     wf = workflow or "main.oxoflow"
     args = ["dry-run", wf, "--json"]
     if samples:
         args += ["--samples", samples]
+    if profile:
+        args += ["--profile", profile]
     for key, value in (config_args or {}).items():
         args += ["--arg", "{}={}".format(key, value)]
     p = run_oxo(args, cwd=cwd)

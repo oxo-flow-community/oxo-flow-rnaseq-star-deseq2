@@ -1,0 +1,21 @@
+# Tiny-fixture end-to-end profile for the synthetic fixture kit committed
+# under test/fixtures/ (320,000 bp genome, 400 genes, 9 units x 4000 pairs).
+#
+# Usage:  oxo-flow run main.oxoflow --profile tiny
+#         oxo-flow dry-run main.oxoflow --profile tiny
+#
+# main.oxoflow sets profile_mode = "override" so these values replace the
+# workflow's [config] defaults. The synthetic reference is local (no
+# Ensembl download or biomaRt network call), and STAR's suffix-array index
+# is sized for the 320 kb genome: STAR's default genomeSAindexNbases=14
+# warns that the genome is too short and writes a ~1.5 GB SAindex, while
+# the STAR-recommended min(14, log2(320000)/2 - 1) = 8 writes ~373 KB.
+# This profile is for the committed tiny fixture only; real genomes use
+# the default empty star_index_extra (STAR default 14) and downloaded
+# Ensembl references.
+[config]
+raw_dir = "test/fixtures/raw"
+genome_fasta = "test/fixtures/reference/genome.fa"
+annotation_gtf = "test/fixtures/reference/genes.gtf"
+gene_symbol_map = "test/fixtures/reference/gene_symbol_map.tsv"
+star_index_extra = "--genomeSAindexNbases 8"

@@ -219,6 +219,10 @@ def check_source_static():
     sh = rules["star_index"]["shell"]
     check("mktemp -d work/star_index." in sh, "star_index lacks work/ mktemp scratch")
     check("trap " in sh, "star_index lacks scratch cleanup trap")
+    check(
+        "for f in genomeParameters.txt Genome SA SAindex chrNameLength.txt sjdbInfo.txt; do" in sh,
+        "star_index does not validate all core generated index files",
+    )
     sh = rules["get_sra"]["shell"]
     check("trap " in sh, "get_sra lacks temp cleanup trap")
     check("head -c 1" in sh, "get_sra lacks FASTQ header validation")
@@ -434,11 +438,13 @@ STUB_STAR = """#!/bin/sh
 prefix=""
 genome_dir=""
 run_mode=""
+sa_bases="14"
 prev=""
 for a in "$@"; do
   if [ "$prev" = "--outFileNamePrefix" ]; then prefix="$a"; fi
   if [ "$prev" = "--genomeDir" ]; then genome_dir="$a"; fi
   if [ "$prev" = "--runMode" ]; then run_mode="$a"; fi
+  if [ "$prev" = "--genomeSAindexNbases" ]; then sa_bases="$a"; fi
   prev="$a"
 done
 if [ -n "${STUB_STAR_LOG:-}" ]; then echo "star $*" >> "$STUB_STAR_LOG"; fi
@@ -449,8 +455,13 @@ if [ "$run_mode" = "genomeGenerate" ]; then
   fi
   if [ "${STUB_STAR_GENOME_FAIL:-0}" = "1" ]; then exit 1; fi
   if [ "${STUB_STAR_GENOME_NOSENTINEL:-0}" = "1" ]; then exit 0; fi
-  printf 'genomeParameters version 2.7.11b\\n' > "$genome_dir/genomeParameters.txt"
+  printf 'genomeParameters version 2.7.11b\\ngenomeSAindexNbases\\t%s\\n' "$sa_bases" > "$genome_dir/genomeParameters.txt"
+  if [ "${STUB_STAR_GENOME_PARTIAL:-0}" = "1" ]; then exit 0; fi
   printf 'indexed\\n' > "$genome_dir/SA"
+  printf 'genome\\n' > "$genome_dir/Genome"
+  printf 'saindex\\n' > "$genome_dir/SAindex"
+  printf 'chrA\\t320000\\t0\\n' > "$genome_dir/chrNameLength.txt"
+  printf 'sjdb\\n' > "$genome_dir/sjdbInfo.txt"
   exit 0
 fi
 if [ -n "$prefix" ]; then
@@ -1200,6 +1211,44 @@ def check_star_index(shells, stubdir):
         check_old_intact(d, "star_index missing sentinel")
         check_no_swap_leftovers(d, "star_index missing sentinel")
 
+        # STAR exits 0 with genomeParameters.txt but missing core index
+        # files (Genome/SAindex/chrNameLength.txt/sjdbInfo.txt): fail closed
+        # and preserve the old validated index. This is the mutation case
+        # for the pre-fix sentinel-only check.
+        d = os.path.join(work, "partial")
+        make_old(d)
+        rc, _, _ = run_shell(
+            shell, d, stubdir, {"STUB_STAR_GENOME_PARTIAL": "1"}
+        )
+        check(rc != 0, "star_index accepted a sentinel-only partial index")
+        check_old_intact(d, "star_index partial index")
+        check_no_swap_leftovers(d, "star_index partial index")
+
+        old_shell = shell.replace(
+            "for f in genomeParameters.txt Genome SA SAindex chrNameLength.txt sjdbInfo.txt; do\n"
+            "    if [ ! -s \"$stage/$f\" ]; then\n"
+            "        echo \"ERROR: STAR genomeGenerate produced no non-empty $f in the staged index\" >&2\n"
+            "        exit 1\n"
+            "    fi\n"
+            "done",
+            "if [ ! -s \"$stage/genomeParameters.txt\" ]; then\n"
+            "    echo \"ERROR: STAR genomeGenerate produced no genomeParameters.txt sentinel\" >&2\n"
+            "    exit 1\n"
+            "fi",
+            1,
+        )
+        check(old_shell != shell, "star_index old-logic mutation setup failed")
+        d = os.path.join(work, "partial-old")
+        make_old(d)
+        rc, _, _ = run_shell(
+            old_shell, d, stubdir, {"STUB_STAR_GENOME_PARTIAL": "1"}
+        )
+        check(
+            rc == 0,
+            "old sentinel-only star_index did not accept the partial stub; "
+            "the partial-index fixture does not exercise the fixed guard",
+        )
+
         # mktemp failure before anything runs: existing sentinel/index intact.
         d = os.path.join(work, "mktemp-fail")
         make_old(d)
@@ -1221,15 +1270,28 @@ def check_star_index(shells, stubdir):
         )
         check(rc == 0, "star_index failed on stub STAR genomeGenerate success: " + err)
         idx = os.path.join(d, "resources", "star_genome")
+        params = read_text(os.path.join(idx, "genomeParameters.txt"))
         check(
-            read_text(os.path.join(idx, "genomeParameters.txt"))
-            == "genomeParameters version 2.7.11b\n",
+            "genomeParameters version 2.7.11b" in params,
             "star_index did not install staged genomeParameters.txt",
         )
         check(
-            read_text(os.path.join(idx, "SA")) == "indexed\n",
-            "star_index did not install staged index data",
+            "genomeSAindexNbases\t14" in params,
+            "star_index genomeParameters.txt changed unexpectedly",
         )
+        for fname in (
+            "genomeParameters.txt",
+            "Genome",
+            "SA",
+            "SAindex",
+            "chrNameLength.txt",
+            "sjdbInfo.txt",
+        ):
+            path = os.path.join(idx, fname)
+            check(
+                os.path.isfile(path) and os.path.getsize(path) > 0,
+                "star_index did not install non-empty " + fname,
+            )
         check_no_swap_leftovers(d, "star_index success")
     finally:
         shutil.rmtree(work, ignore_errors=True)
