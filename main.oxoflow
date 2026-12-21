@@ -1228,23 +1228,33 @@ input = ["results/star/{sample}/Aligned.sortedByCoord.out.bam", "results/qc/rseq
 output = ["results/qc/rseqc/{sample}.inner_distance_freq.txt"]
 shell = """
 set -euo pipefail
-mkdir -p logs/rseqc/rseqc_innerdis
+mkdir -p logs/rseqc/rseqc_innerdis results/qc/rseqc
 out="results/qc/rseqc/{sample}.inner_distance_freq.txt"
 log="logs/rseqc/rseqc_innerdis/{sample}.log"
-prefix="results/qc/rseqc/{sample}"
+# RSeQC also writes <prefix>.inner_distance.txt beside the frequency table.
+# Run it on a private scratch prefix and publish only the declared frequency
+# output so no undeclared side file lands in results/qc/rseqc (upstream
+# declares a different nested name with the same RSeQC output and leaves the
+# sibling in its workdir; see README fidelity row for rseqc_innerdis).
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/rseqc_innerdis.{sample}.XXXXXX")
+cleanup_innerdis() { rm -rf "$SCRATCH"; }
+trap cleanup_innerdis EXIT
+prefix="$SCRATCH/{sample}"
 rm -f "$out" "$log"
 rc=0
 inner_distance.py -r "{input[1]}" -i "{input[0]}" -o "$prefix" > "$log" 2>&1 || rc=$?
+freq="$prefix.inner_distance_freq.txt"
 if [ "$rc" -ne 0 ]; then
     rm -f "$out"
     echo "ERROR: inner_distance.py failed for {sample} (exit $rc)" >&2
     exit "$rc"
 fi
-if [ ! -s "$out" ]; then
+if [ ! -s "$freq" ]; then
     rm -f "$out"
     echo "ERROR: inner_distance.py produced empty output for {sample}" >&2
     exit 1
 fi
+mv "$freq" "$out"
 """
 [rules.environment]
 conda = "envs/rseqc.yaml"

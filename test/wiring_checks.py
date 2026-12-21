@@ -232,7 +232,7 @@ def assert_stale_cleanup(text=None):
         "rseqc_junction_saturation": ['rm -f "$out" "$log"', "%PDF"],
         "rseqc_stat": ['rm -f "$out" "$log"', "trap "],
         "rseqc_infer": ['rm -f "$out" "$log"', "trap "],
-        "rseqc_innerdis": ['rm -f "$out" "$log"'],
+        "rseqc_innerdis": ['rm -f "$out" "$log"', "mktemp -d", 'prefix="$SCRATCH/'],
         "rseqc_readdis": ['rm -f "$out" "$log"', "trap "],
         "rseqc_readdup": ['rm -f "$out" "$log"', "%PDF"],
         "rseqc_readgc": ['rm -f "$out" "$log"', "%PDF"],
@@ -433,8 +433,8 @@ def check_gate_matrix():
         ref_species="mus_musculus",
         ref_release="114",
         ref_build="GRCm39",
-        genome_fasta="/nonexistent/local.fa",
-        annotation_gtf="/nonexistent/local.gtf",
+        genome_fasta="test/fixtures/reference/genome.fa",
+        annotation_gtf="test/fixtures/reference/genes.gtf",
     )
     gcmd = p["get_genome"]["command"]
     acmd = p["get_annotation"]["command"]
@@ -449,6 +449,20 @@ def check_gate_matrix():
         check('release="114"' in cmd, "default " + label + " release rendering changed")
         check('build="GRCh38"' in cmd, "default " + label + " build rendering changed")
 
+    # Missing local overrides fail closed at plan time on 0.38+ (the URLs are
+    # still rendered in the shell, but the dry-run refuses a missing source).
+    missing_ref = run_oxo([
+        "dry-run", "main.oxoflow", "--json", "--samples", "first:1",
+        "--arg", "genome_fasta=/nonexistent/local.fa",
+        "--arg", "annotation_gtf=/nonexistent/local.gtf",
+    ])
+    check(missing_ref.returncode != 0,
+          "missing local genome/annotation overrides did not fail closed")
+    check("/nonexistent/local.fa" in (missing_ref.stderr + missing_ref.stdout)
+          and "/nonexistent/local.gtf" in (missing_ref.stderr + missing_ref.stdout),
+          "missing local override blocker does not name both paths: "
+          + (missing_ref.stderr + missing_ref.stdout)[-800:])
+
     # samples_file override wiring
     dry = dry_run_json({"samples_file": "test/fixtures/samples_alt.tsv"}, samples="first:1")
     init = plan_by_name(dry["plan"])["deseq2_init"]
@@ -456,10 +470,16 @@ def check_gate_matrix():
         init["inputs_expanded"] == ["results/counts/all.tsv", "test/fixtures/samples_alt.tsv"],
         "samples_file override not reflected in deseq2_init inputs: {}".format(init["inputs_expanded"]),
     )
-    missing = dry_run_json({"samples_file": "/tmp/oxo-missing-samples.tsv"}, samples="first:1")
+    missing = run_oxo([
+        "dry-run", "main.oxoflow", "--json", "--samples", "first:1",
+        "--arg", "samples_file=/tmp/oxo-missing-samples.tsv",
+    ])
+    check(missing.returncode != 0,
+          "missing samples_file override did not fail closed")
     check(
-        "/tmp/oxo-missing-samples.tsv" in missing.get("missing_inputs", []),
-        "missing samples_file override not reported as a missing input",
+        "/tmp/oxo-missing-samples.tsv" in (missing.stderr + missing.stdout),
+        "missing samples_file override not reported as a missing input: "
+        + (missing.stderr + missing.stdout)[-800:],
     )
 
 
@@ -643,6 +663,15 @@ def check_mutations():
     mut = text[:idx_a] + mut_blk_a + text[idx_next_a:]
     expect_failure("annotation directory mapped to gtf_release", assert_ref_wiring, mut)
 
+    # 8b. rseqc_innerdis writes to the shared results prefix again (side output)
+    block_start = text.index('name = "rseqc_innerdis"')
+    block_end = text.index('[[rules]]', block_start)
+    block = text[block_start:block_end]
+    mut_block = block.replace('prefix="$SCRATCH/{sample}"', 'prefix="results/qc/rseqc/{sample}"', 1)
+    check(mut_block != block, "mutation setup failed: innerdis scratch prefix")
+    mut = text[:block_start] + mut_block + text[block_end:]
+    expect_failure("innerdis shared prefix side output", assert_stale_cleanup, mut)
+
     # 9. multi-contrast indexing reverted in deseq2.R
     d2_path = os.path.join(ROOT, "scripts", "deseq2.R")
     orig = read_text(d2_path)
@@ -671,7 +700,7 @@ def main():
             ("metadata/README claims match reality", assert_metadata_and_docs),
             ("dry-run gate matrix + config overrides", check_gate_matrix),
             ("metadata-driven get_sra/fastp workflow", check_metadata_workflow),
-            ("mutation self-tests (12 reverts caught)", check_mutations),
+            ("mutation self-tests (13 reverts caught)", check_mutations),
         ]
     )
 
