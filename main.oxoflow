@@ -58,22 +58,14 @@
 # defaults apply), and get_sra reads {meta.sra} per unit, downloading into
 # the raw_dir naming convention so trimming/alignment consume the reads
 # automatically (upstream get_units_fastqs).
-# Synced to upstream v3.1.2 on 2026-11-17 (compare v3.1.1...v3.1.2 — upstream
-# PR #105 "do not do manual mirror selection, but use biomaRt's better auto…"):
-# upstream's delta is (a) scripts/gene2symbol.R rewritten to drop the manual
-# mirror loop in favour of biomaRt's own auto mirror selection with a new
-# version= argument, envs/biomart.yaml re-pinned to bioconductor-biomart 2.68
-# (r-tidyverse/r-dbplyr dropped), and (b) the Ensembl ref release default
-# 115 -> 114 (config/config.yaml + .test/*). The port tracks (b): ref_release
-# and the three Ensembl download URLs now follow release-114. The port
-# deliberately keeps its own scripts/gene2symbol.R + envs/biomart.yaml
-# (biomaRt 2.62.0 + tidyverse 2.0.0 + dbplyr 2.5.0 mirror chain incl. the
-# browser-UA WAF fallback, issues #7/#10): that combination is what the
-# live-verified rating attests to, the fallback directly covers the Ensembl
-# edge-WAF 403/405 failures the upstream rewrite targets, and biomaRt
-# 2.62's useEnsembl has no version= parameter to feed the new lookup.
-# Upstream's remaining delta is key-order churn in the align/diffexp/qc/
-# ref/trim rules (no-ops).
+# Upstream v3.1.2 changes: the Ensembl release default moves from 115 to 114
+# (tracked here: ref_release and the three download URLs follow release 114),
+# and scripts/gene2symbol.R moves to biomaRt 2.68 auto mirror selection with
+# a version= argument. This port keeps its pinned biomaRt 2.62.0 +
+# tidyverse 2.0.0 + dbplyr 2.5.0 stack with the manual mirror chain and
+# browser-UA WAF fallback, because biomaRt 2.62 has no version= parameter
+# and the fallback covers Ensembl edge-WAF 403/405 failures. See
+# scripts/gene2symbol.R for the script-level details.
 # Caption half ported: fastp_pe/fastp_se/pca_*/deseq2 carry `report = "…"`
 # annotations (upstream workflow/report/*.rst captions; engine 0.17.0+
 # rule-captions section; older engines ignore the key). Not ported (see
