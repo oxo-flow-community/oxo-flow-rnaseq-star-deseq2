@@ -66,6 +66,9 @@ echo "==> script-field quoting/argument wiring"
 echo "==> Python script checks (count-matrix/gtf2bed)"
 "$PYTHON" test/python_script_checks.py
 
+echo "==> README example sheets/cohort/quickstart checks"
+"$PYTHON" test/readme_example_checks.py
+
 echo "==> R script checks (stub packages; real DESeq2/ashr numeric if available)"
 bash test/r_checks.sh
 

@@ -1,19 +1,19 @@
 #!/usr/bin/env Rscript
 # Annotate Ensembl gene ids with gene symbols via biomaRt (with mirror
 # fallback). Port of gene2symbol.R from snakemake-workflows/rna-seq-star-
-# deseq2 (v3.1.1) with TWO deliberate deviations (issues #7, #10):
+# deseq2 (v3.1.1) with two deliberate robustness deviations:
 #
 # 1. The "uswest" mirror hop is dropped: biomaRt 2.62 validates mirrors
 #    against [www, useast, asia] and rejects "uswest", so every retry
 #    round wasted one guaranteed-fail attempt. Chain: useast -> asia -> www.
 #
-# 2. WAF-resilient fallback (2026-09): Ensembl's edge WAF started
+# 2. WAF-resilient fallback: Ensembl's edge WAF started
 #    rejecting biomaRt's default curl/httr2 user-agent (HTTP 403 on GET
 #    to /biomart/martservice) and rejecting POST from the www host
 #    outright (HTTP 405), which makes plain useEnsembl()+getBM() fail on
 #    every mirror regardless of network health. When the mirror loop is
 #    exhausted, the script automatically switches to a self-contained
-#    workaround, verified live end-to-end (TP53/BRCA1 round-trip):
+#    workaround, verified end-to-end (TP53/BRCA1 round-trip):
 #      a. patch .getArchiveList: biomaRt validates the current Ensembl
 #         release by scraping an archives HTML page; the WAF 403 breaks
 #         that too. Fetch it with a browser UA across asia/www/useast.
@@ -26,15 +26,13 @@
 #    after the normal path has failed on all mirrors; when Ensembl is
 #    reachable the original behaviour is preserved exactly.
 #
-# v3.1.2 sync note (2026-11-17): upstream replaced the manual mirror loop
-# with biomaRt's own auto mirror selection (upstream PR #105), re-pinned
-# bioconductor-biomart to 2.68, passed version= from ref/release and dropped
-# r-tidyverse/r-dbplyr from the env. This script deliberately keeps the
-# live-verified pinned combination (biomaRt 2.62.0 + tidyverse 2.0.0 +
-# dbplyr 2.5.0) and the WAF fallback below — 2.62's useEnsembl has no
+# v3.1.2 note: upstream replaced the manual mirror loop with biomaRt's own
+# auto mirror selection, re-pinned bioconductor-biomart to 2.68, passed
+# version= from ref/release and dropped r-tidyverse/r-dbplyr from the env.
+# This script keeps the pinned combination (biomaRt 2.62.0 + tidyverse 2.0.0 +
+# dbplyr 2.5.0) and the WAF fallback below: biomaRt 2.62's useEnsembl has no
 # version= parameter, and the fallback covers the Ensembl edge-WAF 403/405
-# failures that motivated the upstream rewrite. See the main.oxoflow header
-# for the full sync record.
+# failures that motivated the upstream rewrite.
 #
 # Offline symbol map (optional, config key `gene_symbol_map`): when the
 # fifth argument is non-empty, no Ensembl/biomaRt request is made at all

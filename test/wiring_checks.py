@@ -318,6 +318,105 @@ def assert_env_pins(env_texts=None):
     audit_env_specs(env_texts)
 
 
+def validate_doc_claims(readme, meta):
+    """Guards for qualified tool-version claims and accurate usability docs."""
+    # Flatten prose and code comments so multi-line/comment-wrapped claims
+    # can be checked as single phrases.
+    raw = " ".join(ln.strip().lstrip("#").strip() for ln in readme.splitlines())
+    flat = " ".join(raw.split())
+    meta_desc = meta.get("description", "")
+    # Tool-version claims must be qualified, not "same tool versions": the
+    # biomaRt stack differs from upstream v3.1.2 (biomaRt 2.68 only).
+    check("same tool versions" not in readme.lower(),
+          "README still claims same tool versions as upstream")
+    check("same tool versions" not in meta_desc.lower(),
+          "metadata.json still claims same tool versions as upstream")
+    check("tool-version deviations" in flat and "biomaRt 2.62.0" in flat and "2.68" in flat,
+          "README missing qualified tool-version deviation note")
+    check("tool-version deviations" in meta_desc and "biomaRt 2.62.0" in meta_desc
+          and "2.68" in meta_desc,
+          "metadata description missing qualified biomaRt deviation note")
+    for pin in ("biomaRt 2.62.0", "r-tidyverse 2.0.0", "r-dbplyr 2.5.0", "r-cli 3.6.5"):
+        check(pin in flat, "README missing biomaRt stack pin: " + pin)
+    check({"bioconductor-biomart", "r-tidyverse", "r-dbplyr", "r-cli"}
+          <= set(meta.get("tools", [])),
+          "metadata tools missing part of the biomaRt stack")
+
+    # Offline wording: no reference/biomaRt network, but first-run conda env
+    # creation still applies; name which overrides skip which network call.
+    check("(no network" not in readme.lower(),
+          "README still calls the tiny workflow 'no network'")
+    check("no Ensembl or biomaRt requests" in flat,
+          "README tiny workflow must say no Ensembl/biomaRt requests")
+    check("The first run still creates the content-addressed conda environments, "
+          "so air-gapped hosts must pre-stage them first" in flat,
+          "README must state first-run conda env creation / pre-stage for air-gapped hosts")
+    check("Set both genome_fasta and annotation_gtf to local files to skip the Ensembl downloads"
+          in flat,
+          "README must state both genome_fasta and annotation_gtf skip Ensembl")
+    check("conda environments must already be pre-staged on air-gapped hosts" in flat,
+          "README offline note must mention pre-staged conda envs")
+
+    # units_file drives count_matrix only; per-unit metadata is metadata_file.
+    check("unit sheet used by count-matrix and the per-unit rules" not in flat,
+          "README still claims units_file drives the per-unit rules")
+    check("the unit sheet read by `count_matrix`" in flat,
+          "README must say units_file is read by count_matrix")
+    check("values are read only from this sheet" in flat,
+          "README must state per-unit fastp/SRA metadata come only from metadata_file")
+    check("units_file only feeds count_matrix" in flat,
+          "README recipe must note units_file only feeds count_matrix")
+
+    # Default-design guidance: replication alone is insufficient; the batch
+    # effect must not be confounded with treatment, and a preflight exists.
+    check("Replication alone is not sufficient" in flat,
+          "README must state replication alone does not guarantee full rank")
+    check("not collinear (confounded) with the treatment terms" in flat,
+          "README must state the unconfounded batch/effect requirement")
+    check("jointly_handled2 == treatment_1treated" in flat and "rank 4" in flat,
+          "README missing the confounded-batch 8-sample counterexample")
+    check("Rscript scripts/check-design.R" in flat,
+          "README must document the scripts/check-design.R preflight")
+    check("so the interaction column is not all zero and the model matrix is full rank"
+          not in flat,
+          "README still claims replication alone makes the model matrix full rank")
+    check("either include every combination with replicates or set" not in flat,
+          "README still states the false replication-sufficiency rule")
+
+    # Strandedness source: [config] units_file feeds count_matrix; metadata_file
+    # supplies only fastp_adapters/fastp_extra/sra.
+    check("count_matrix` reads it (with `sample_name`/`unit_name`) from `[config] units_file`"
+          in flat,
+          "README must say count_matrix reads strandedness from units_file")
+    check("not from `[workflow] metadata_file`" in flat,
+          "README must say strandedness is not read from metadata_file")
+    meta_row = next((ln for ln in readme.splitlines() if ln.startswith("| `metadata_file`")), "")
+    units_row = next((ln for ln in readme.splitlines() if ln.startswith("| `units_file`")), "")
+    check(meta_row and "strandedness" not in meta_row,
+          "README metadata_file row must not claim strandedness")
+    check("fastp_adapters" in meta_row and "sra" in meta_row,
+          "README metadata_file row should list fastp/SRA metadata")
+    check(units_row and "strandedness" in units_row,
+          "README units_file row must mention strandedness")
+    check("the count-matrix sample/unit/strandedness mapping comes from [config] units_file"
+          in meta_desc,
+          "metadata description must attribute strandedness mapping to [config] units_file")
+    check("Per-unit fastp overrides and SRA accessions come from the metadata sheet"
+          in meta_desc,
+          "metadata description must scope metadata_file to fastp/SRA metadata")
+    check("SRA accessions, strandedness) comes from the metadata sheet" not in meta_desc,
+          "metadata description still attributes strandedness to metadata_file")
+
+    # RSeQC rule count wording/label (the suite executes all eight rules).
+    check(re.search(r"all eight\s+RSeQC tools", readme) is not None,
+          "README must say all eight RSeQC tools")
+    check("all seven" not in flat.lower(),
+          "README still says seven RSeQC tools")
+    qc = read_text(os.path.join(ROOT, "test", "qc_checks.py"))
+    check("RSeQC 7 rules" not in qc,
+          "qc_checks.py still labels the RSeQC suite as 7 rules")
+
+
 def assert_metadata_and_docs():
     meta = json.loads(read_text(os.path.join(ROOT, "metadata.json")))
     rules, _ = parse_source_rules()
@@ -347,6 +446,16 @@ def assert_metadata_and_docs():
     fidelity = readme[readme.index("## Fidelity"):]
     check("derived from `ref_species`" in fidelity, "fidelity table lacks ref URL derivation")
     check("scatter over `pca_variables`" in fidelity, "fidelity table lacks pca scatter")
+    # Wiring guards for the metadata/strandedness attribution.
+    main_text = read_text(os.path.join(ROOT, "main.oxoflow"))
+    used_meta = set(re.findall(r"\{meta\.([A-Za-z0-9_]+)\}", main_text))
+    check(used_meta == {"sra", "fastp_adapters", "fastp_extra"},
+          "unexpected {meta.*} bindings consumed by workflow: " + str(sorted(used_meta)))
+    check("{meta.strandedness}" not in main_text,
+          "main.oxoflow must not consume {meta.strandedness}")
+    check("{config.units_file}" in rules["count_matrix"]["block"],
+          "count_matrix rule must pass {config.units_file} (strandedness source)")
+    validate_doc_claims(readme, meta)
 
 
 def statuses(plan, names):
@@ -679,6 +788,37 @@ def check_mutations():
     check(mut_d2 != orig, "deseq2.R mutation text did not change")
     expect_failure("multi-contrast indexing reverted", assert_deseq2_script_indexing, mut_d2)
 
+    # 10. unqualified "same tool versions" doc claim restored in README
+    readme = read_text(os.path.join(ROOT, "README.md"))
+    meta = json.loads(read_text(os.path.join(ROOT, "metadata.json")))
+    mut_readme = readme.replace(
+        "equivalent analysis steps invoked through oxo-flow; tool-version deviations "
+        "from upstream are documented in [Fidelity](#fidelity) (e.g. biomaRt 2.62.0 "
+        "vs upstream 2.68).",
+        "same tool versions and equivalent analysis steps, invoked through oxo-flow.",
+        1,
+    )
+    check(mut_readme != readme, "mutation setup failed: same-tool-versions claim")
+    expect_failure("README same-tool-versions claim restored",
+                   validate_doc_claims, mut_readme, meta)
+
+    # 11. strandedness misattributed to metadata_file in metadata.json
+    mut_meta = json.loads(json.dumps(meta))
+    old_attr = (
+        "Per-unit fastp overrides and SRA accessions come from the metadata sheet "
+        "([workflow] metadata_file, default config/units.tsv); the count-matrix "
+        "sample/unit/strandedness mapping comes from [config] units_file "
+        "(default config/units.tsv);"
+    )
+    wrong_attr = (
+        "Per-unit metadata (fastp overrides, SRA accessions, strandedness) comes "
+        "from the metadata sheet ([workflow] metadata_file, default config/units.tsv);"
+    )
+    check(old_attr in mut_meta["description"], "mutation setup failed: metadata attribution phrase")
+    mut_meta["description"] = mut_meta["description"].replace(old_attr, wrong_attr, 1)
+    expect_failure("metadata strandedness attributed to metadata_file",
+                   validate_doc_claims, readme, mut_meta)
+
 
 def main():
     env_snapshot = {}
@@ -700,7 +840,7 @@ def main():
             ("metadata/README claims match reality", assert_metadata_and_docs),
             ("dry-run gate matrix + config overrides", check_gate_matrix),
             ("metadata-driven get_sra/fastp workflow", check_metadata_workflow),
-            ("mutation self-tests (13 reverts caught)", check_mutations),
+            ("mutation self-tests (15 reverts caught)", check_mutations),
         ]
     )
 

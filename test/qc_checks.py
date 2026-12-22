@@ -321,7 +321,8 @@ def main():
     try:
         run_python_checks(
             [
-                ("RSeQC 7 rules success/failure/zero-junction/PDF", lambda: check_rseqc(plan, stubdir)),
+                ("RSeQC {} rules success/failure/zero-junction/PDF".format(len(RSEQC_RULES)),
+                 lambda: check_rseqc(plan, stubdir)),
                 ("MultiQC report validation and stale cleanup", lambda: check_multiqc(plan, stubdir)),
             ]
         )
