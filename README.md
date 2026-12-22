@@ -33,7 +33,7 @@ the `pca` rule, the per-unit metadata features (per-unit
 `fastp_adapters`/`fastp_extra` lookup and the SRA auto-feed), and the
 `report = "…"` caption annotations all need **>= 0.17.0** — on older
 engines the scatter script would not receive `{variable}` and per-unit
-metadata is unavailable. (The live-test fleet pins engine v0.36.1.)
+metadata is unavailable. (Validated and CI-pinned on oxo-flow v0.38.0.)
 Release binary (recommended):
 
 ```bash
@@ -232,7 +232,7 @@ notes per row); they appear as `skip` in the default dry-run plan.
 | rseqc_junction_saturation | `rseqc_junction_saturation` | RSeQC 5.0.4 | `junction_saturation.py -q 255 ...` verbatim |
 | rseqc_stat | `rseqc_stat` | RSeQC 5.0.4 | `bam_stat.py -i <bam> > <out> 2> <log>` verbatim |
 | rseqc_infer | `rseqc_infer` | RSeQC 5.0.4 | `infer_experiment.py -r <bed> -i <bam> > <out> 2> <log>` verbatim |
-| rseqc_innerdis | `rseqc_innerdis` | RSeQC 5.0.4 | `inner_distance.py -r <bed> -i <bam> -o <prefix>` verbatim |
+| rseqc_innerdis | `rseqc_innerdis` | RSeQC 5.0.4 | `inner_distance.py -r <bed> -i <bam> -o <prefix>` on a per-rule scratch prefix; only the declared frequency table is moved to `results/qc/rseqc/{sample}.inner_distance_freq.txt`, so the sibling `<prefix>.inner_distance.txt` side output stays in scratch and is cleaned by the EXIT trap. Output-path divergence documented: upstream v3.1.2 declares `{sample}-{unit}.inner_distance_freq.inner_distance.txt` (prefix derived by stripping `.inner_distance.txt`) and leaves the sibling `<prefix>.inner_distance.txt` in its workdir; the port keeps the original `{sample}.inner_distance_freq.txt` contract (MultiQC receives the same distribution) and removes the undeclared side file |
 | rseqc_readdis | `rseqc_readdis` | RSeQC 5.0.4 | `read_distribution.py -r <bed> -i <bam>` verbatim |
 | rseqc_readdup | `rseqc_readdup` | RSeQC 5.0.4 | `read_duplication.py -i <bam> -o <prefix>` verbatim |
 | rseqc_readgc | `rseqc_readgc` | RSeQC 5.0.4 | `read_GC.py -i <bam> -o <prefix>` verbatim |
@@ -377,7 +377,7 @@ and the pinned dry-run plan to cover:
   empty entries in both deseq2-init.R and deseq2.R (with a mutation reverting
   deseq2-init's splitter to naive `strsplit` caught).
 
-CI pins the oxo-flow v0.36.1 versioned release asset with its SHA-256 and
+CI pins the oxo-flow v0.38.0 versioned release asset with its SHA-256 and
 runs the same script with `PYTHON` providing the pinned `pandas==2.3.2` and
 `gffutils==0.13`. Real DESeq2/ashr numeric checks and the real-STAR
 tiny-profile block print `SKIP` on the CI runner (only base R is installed

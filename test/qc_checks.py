@@ -85,6 +85,8 @@ elif tool == "inner_distance.py":
     out = prefix + ".inner_distance_freq.txt"
     mkparent(out)
     open(out, "w").write("0.0\\t1\\n10.0\\t2\\n")
+    # RSeQC also emits the sibling distribution file beside <prefix>.
+    open(prefix + ".inner_distance.txt", "w").write("side\\n")
 elif tool == "bam_stat.py":
     sys.stdout.write("Total records: 100\\n")
 elif tool == "infer_experiment.py":
@@ -174,7 +176,9 @@ def check_rseqc(plan, stubdir):
             def run_case(label, env):
                 d = os.path.join(work, prefix + "-" + label)
                 os.makedirs(os.path.join(d, "results", "qc", "rseqc"), exist_ok=True)
-                rc, so, se = run_shell(cmd, d, env, stubdir)
+                run_env = {"TMPDIR": d}
+                run_env.update(env)
+                rc, so, se = run_shell(cmd, d, run_env, stubdir)
                 return d, rc, so, se
 
             # success
@@ -190,6 +194,13 @@ def check_rseqc(plan, stubdir):
                         check(os.path.getsize(p) > 0, "junction BED unexpectedly empty")
                 elif kind == "prefix-txt":
                     check(os.path.getsize(p) > 0, "inner distance output empty")
+                    side = os.path.join(d, "results", "qc", "rseqc",
+                                        "A-lane1.inner_distance.txt")
+                    check(not os.path.exists(side),
+                          "rseqc_innerdis left undeclared side output in results: " + side)
+                    leftovers = [n for n in os.listdir(d) if n.startswith("rseqc_innerdis.")]
+                    check(not leftovers,
+                          "rseqc_innerdis scratch not cleaned: {}".format(leftovers))
                 elif kind == "stdout":
                     check(os.path.getsize(p) > 0, "stdout output empty")
 
