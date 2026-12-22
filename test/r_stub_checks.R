@@ -128,6 +128,17 @@ DESeqDataSetFromMatrix <- function(countData, colData, design) {
   vars <- all.vars(design)
   missing <- setdiff(vars, colnames(colData))
   if (length(missing) > 0) stop("stub DESeq2: design variables missing: ", paste(missing, collapse = ","))
+  # Mirror real DESeq2 checkFullRank(): reject rank-deficient designs such
+  # as an interaction column with no samples in a treatment combination.
+  mm <- model.matrix(design, data = as.data.frame(colData))
+  r <- qr(mm)$rank
+  if (r < ncol(mm)) {
+    zero <- colnames(mm)[colSums(abs(mm)) == 0]
+    stop("stub DESeq2 checkFullRank: the model matrix is not full rank (rank ",
+         r, " < ", ncol(mm), " columns",
+         if (length(zero) > 0) paste0("; zero columns: ", paste(zero, collapse = ", ")) else "",
+         ")")
+  }
   trace_line(paste0("INIT design=", paste(deparse(design), collapse = " ")))
   structure(list(counts = as.matrix(countData), colData = colData,
                  design = design, size_factors = rep(1, ncol(countData))),
@@ -235,13 +246,15 @@ run_r <- function(script, script_args, trace = file.path(work, "trace.txt"), ext
   list(status = st, output = out, trace = tr)
 }
 
-run_init <- function(model, samples_file, tag, threads = 1, script = file.path(root, "scripts", "deseq2-init.R")) {
+run_init <- function(model, samples_file, tag, threads = 1,
+                    script = file.path(root, "scripts", "deseq2-init.R"),
+                    counts = counts_file) {
   outdir <- file.path(work, tag)
   dir.create(outdir, showWarnings = FALSE)
   rds <- file.path(outdir, "all.rds")
   norm <- file.path(outdir, "normcounts.tsv")
   log <- file.path(outdir, "init.log")
-  res <- run_r(script, c(counts_file, samples_file, rds, norm, model,
+  res <- run_r(script, c(counts, samples_file, rds, norm, model,
                          "treatment_1,treatment_2", "untreated,untreated",
                          "jointly_handled", as.character(threads), log))
   res$rds <- rds; res$norm <- norm; res$log <- log; res$outdir <- outdir
@@ -413,6 +426,182 @@ res <- run_r(file.path(root, "scripts", "deseq2-init.R"), c(
 ))
 check(res$status != 0, "stale-output init failure still failed")
 check(!file.exists(stale_rds) && !file.exists(stale_norm), "stale outputs not cleared on failure")
+
+cat("==> README example sheets: default design full rank + deseq2-init\n")
+readme_tsv_blocks <- function(path) {
+  lines <- readLines(path, warn = FALSE)
+  blocks <- list()
+  in_block <- FALSE
+  lang <- ""
+  buf <- character(0)
+  for (ln in lines) {
+    if (!in_block) {
+      if (grepl("^```", ln)) {
+        in_block <- TRUE
+        lang <- sub("^```", "", ln)
+        buf <- character(0)
+      }
+    } else if (grepl("^```[[:space:]]*$", ln)) {
+      if (identical(lang, "tsv")) blocks[[length(blocks) + 1]] <- buf
+      in_block <- FALSE
+    } else {
+      buf <- c(buf, ln)
+    }
+  }
+  blocks
+}
+
+readme_block_with <- function(blocks, predicate, label) {
+  hits <- Filter(function(b) length(b) > 0 && predicate(b[[1]]), blocks)
+  check(length(hits) == 1,
+        paste0("README must contain exactly one ", label,
+               " tsv example block (found ", length(hits), ")"))
+  hits[[1]]
+}
+
+model_full_rank_check <- function(samples_file, model) {
+  d <- read.delim(samples_file, header = TRUE, sep = "\t",
+                  check.names = FALSE, stringsAsFactors = FALSE)
+  # Mirror deseq2-init.R releveling for the default design variables.
+  if ("treatment_1" %in% names(d)) d$treatment_1 <- relevel(factor(d$treatment_1), "untreated")
+  if ("treatment_2" %in% names(d)) d$treatment_2 <- relevel(factor(d$treatment_2), "untreated")
+  if ("jointly_handled" %in% names(d)) d$jointly_handled <- factor(d$jointly_handled)
+  X <- model.matrix(as.formula(model), data = d)
+  list(rows = nrow(X), cols = ncol(X), rank = qr(X)$rank,
+       zero = colnames(X)[colSums(abs(X)) == 0], data = d)
+}
+
+write_units_counts <- function(units_df, out_file) {
+  sample_names <- unique(units_df$sample_name)
+  genes <- sprintf("g%02d", 1:12)
+  mat <- matrix(0L, nrow = length(genes), ncol = length(sample_names),
+                dimnames = list(genes, sample_names))
+  for (u in seq_len(nrow(units_df))) {
+    s <- units_df$sample_name[[u]]
+    for (i in seq_along(genes)) {
+      val <- 20L + i * 3L
+      if (s %in% c("C", "D", "E", "H")) val <- val + 7L
+      if (grepl("-lane2$", units_df$unit_key[[u]])) val <- val + 5L
+      mat[i, s] <- mat[i, s] + val
+    }
+  }
+  write.table(data.frame(gene = genes, mat, check.names = FALSE), out_file,
+              sep = "\t", quote = FALSE, row.names = FALSE)
+  out_file
+}
+
+blocks <- readme_tsv_blocks(file.path(root, "README.md"))
+samples_lines <- readme_block_with(blocks, function(h) startsWith(h, "sample_name\t"),
+                                   "samples.tsv")
+units_lines <- readme_block_with(blocks, function(h) startsWith(h, "unit_key\t"),
+                                 "units.tsv")
+cohort_lines <- readme_block_with(blocks, function(h) identical(h, "name\tsamples"),
+                                  "cohort.tsv")
+readme_samples <- file.path(work, "readme-samples.tsv")
+readme_units <- file.path(work, "readme-units.tsv")
+readme_cohort <- file.path(work, "readme-cohort.tsv")
+writeLines(samples_lines, readme_samples)
+writeLines(units_lines, readme_units)
+writeLines(cohort_lines, readme_cohort)
+
+sdf <- read.delim(readme_samples, check.names = FALSE, stringsAsFactors = FALSE,
+                  colClasses = "character")
+udf <- read.delim(readme_units, check.names = FALSE, stringsAsFactors = FALSE,
+                  colClasses = "character")
+cdf <- read.delim(readme_cohort, check.names = FALSE, stringsAsFactors = FALSE,
+                  colClasses = "character")
+check(identical(names(cdf), c("name", "samples")),
+      "README cohort.tsv header must be name<TAB>samples")
+check(identical(cdf$name, "units"), "README cohort.tsv group name must be 'units'")
+cohort_units <- trimws(strsplit(cdf$samples[[1]], ",", fixed = TRUE)[[1]])
+check(identical(cohort_units, udf$unit_key),
+      "README cohort.tsv samples must list every README unit_key in order")
+check(setequal(unique(udf$sample_name), sdf$sample_name),
+      "README units.tsv sample_name values must match samples.tsv")
+check(identical(sdf$sample_name, c("A", "B", "C", "D", "E", "F", "G", "H")),
+      "README samples example should be the shipped A-H sheet")
+check(length(unique(udf$unit_key)) == nrow(udf),
+      "README units.tsv has duplicate unit_key")
+
+default_model <- "~jointly_handled + treatment_1 * treatment_2"
+mm <- model_full_rank_check(readme_samples, default_model)
+check(mm$rows == nrow(sdf) && mm$cols == 5,
+      "README default design matrix shape unexpected")
+check(mm$rank == mm$cols,
+      paste0("README samples example is rank deficient for the default design: rank ",
+             mm$rank, " < ", mm$cols, "; zero columns: ",
+             paste(mm$zero, collapse = ", ")))
+check(length(mm$zero) == 0,
+      paste("README default design has zero column(s):", paste(mm$zero, collapse = ", ")))
+combos <- table(mm$data$treatment_1, mm$data$treatment_2)
+check(nrow(combos) == 2 && ncol(combos) == 2 && all(combos >= 2),
+      "README samples example must replicate all four treatment_1 x treatment_2 combinations")
+
+# Negative control: the former 4-sample A-D sheet is rank deficient (zero
+# interaction column); the default-design guard must reject it.
+old_min <- file.path(work, "old-minimal-samples.tsv")
+writeLines(c("sample_name\ttreatment_1\ttreatment_2\tjointly_handled",
+             "A\tuntreated\tuntreated\t1",
+             "B\tuntreated\ttreated\t1",
+             "C\ttreated\tuntreated\t1",
+             "D\ttreated\tuntreated\t2"), old_min)
+old_mm <- model_full_rank_check(old_min, default_model)
+check(old_mm$rank < old_mm$cols &&
+        "treatment_1treated:treatment_2treated" %in% old_mm$zero,
+      "default-design guard failed to reject the former A-D example sheet")
+
+# Execute the actual deseq2-init.R against the documented README sheets.
+readme_counts <- write_units_counts(udf, file.path(work, "readme-counts.tsv"))
+d_readme <- run_init("", readme_samples, "readme", counts = readme_counts)
+check(d_readme$status == 0,
+      paste("README example deseq2-init failed:", paste(d_readme$output, collapse = "\n")))
+check(file.exists(d_readme$rds) && file.info(d_readme$rds)$size > 0,
+      "README example RDS missing/empty")
+check(file.exists(d_readme$norm) && file.info(d_readme$norm)$size > 0,
+      "README example normcounts missing/empty")
+norm_readme <- read.delim(d_readme$norm, check.names = FALSE)
+check(ncol(norm_readme) == 1 + length(sdf$sample_name),
+      "README example normcounts sample columns wrong")
+check(any(grepl("^INIT design=~jointly_handled \\+ treatment_1 \\* treatment_2",
+                d_readme$trace)),
+      "README example deseq2-init did not use the default interaction design")
+
+# Negative control through deseq2-init.R + stub checkFullRank: old A-D sheet
+# with its own counts fails closed (rank-deficient, zero interaction column).
+old_units <- udf[udf$unit_key %in% c("A-lane1", "A-lane2", "B-lane1", "C-lane1", "D-lane1"), , drop = FALSE]
+old_counts <- write_units_counts(old_units, file.path(work, "old-min-counts.tsv"))
+d_old <- run_init("", old_min, "readme-old-min", counts = old_counts)
+check(d_old$status != 0, "deseq2-init accepted the rank-deficient old A-D example")
+check(!file.exists(d_old$rds) && !file.exists(d_old$norm),
+      "deseq2-init left outputs after full-rank rejection")
+check(grepl("not full rank", log_text(d_old), fixed = TRUE),
+      paste("old A-D example did not fail with a full-rank error:", log_text(d_old)))
+check(grepl("treatment_1treated:treatment_2treated", log_text(d_old), fixed = TRUE),
+      paste("old A-D full-rank error did not name the zero interaction column:", log_text(d_old)))
+
+# Negative control through deseq2-init.R: the former quickstart
+# `-t deseq2 --samples first:2` cohort (A-lane1, A-lane2 -> column A) against
+# the full default A-H samples_file fails closed on coverage.
+first2_units <- udf[udf$unit_key %in% c("A-lane1", "A-lane2"), , drop = FALSE]
+first2_counts <- write_units_counts(first2_units, file.path(work, "first2-counts.tsv"))
+d_first2 <- run_init("", samples_default, "readme-first2", counts = first2_counts)
+check(d_first2$status != 0, "deseq2-init accepted the former first:2 quickstart cohort")
+check(!file.exists(d_first2$rds) && !file.exists(d_first2$norm),
+      "deseq2-init left outputs after first:2 coverage failure")
+check(grepl("missing in count matrix: [B, C, D, E, F, G, H]", log_text(d_first2), fixed = TRUE),
+      paste("first:2 coverage error unexpected:", log_text(d_first2)))
+
+# Negative control through deseq2-init.R: the former 3-unit cohort example
+# (A-lane1, A-lane2, B-lane1 -> columns A, B) against the README A-H sheet
+# fails closed with missing C..H.
+cohort3_units <- udf[udf$unit_key %in% c("A-lane1", "A-lane2", "B-lane1"), , drop = FALSE]
+cohort3_counts <- write_units_counts(cohort3_units, file.path(work, "cohort3-counts.tsv"))
+d_cohort3 <- run_init("", readme_samples, "readme-cohort3", counts = cohort3_counts)
+check(d_cohort3$status != 0, "deseq2-init accepted the former 3-unit cohort example")
+check(!file.exists(d_cohort3$rds) && !file.exists(d_cohort3$norm),
+      "deseq2-init left outputs after cohort coverage failure")
+check(grepl("missing in count matrix: [C, D, E, F, G, H]", log_text(d_cohort3), fixed = TRUE),
+      paste("former 3-unit cohort coverage error unexpected:", log_text(d_cohort3)))
 
 cat("==> deseq2.R contrasts (default / alt / multi-contrast / string-form)\n")
 r_def <- run_contrast(d_def$rds, "treatment_1", "c-def")

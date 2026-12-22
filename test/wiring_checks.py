@@ -318,6 +318,65 @@ def assert_env_pins(env_texts=None):
     audit_env_specs(env_texts)
 
 
+def validate_doc_claims(readme, meta):
+    """Guards for qualified tool-version claims and accurate usability docs."""
+    # Flatten prose and code comments so multi-line/comment-wrapped claims
+    # can be checked as single phrases.
+    raw = " ".join(ln.strip().lstrip("#").strip() for ln in readme.splitlines())
+    flat = " ".join(raw.split())
+    meta_desc = meta.get("description", "")
+    # Tool-version claims must be qualified, not "same tool versions": the
+    # biomaRt stack differs from upstream v3.1.2 (biomaRt 2.68 only).
+    check("same tool versions" not in readme.lower(),
+          "README still claims same tool versions as upstream")
+    check("same tool versions" not in meta_desc.lower(),
+          "metadata.json still claims same tool versions as upstream")
+    check("tool-version deviations" in flat and "biomaRt 2.62.0" in flat and "2.68" in flat,
+          "README missing qualified tool-version deviation note")
+    check("tool-version deviations" in meta_desc and "biomaRt 2.62.0" in meta_desc
+          and "2.68" in meta_desc,
+          "metadata description missing qualified biomaRt deviation note")
+    for pin in ("biomaRt 2.62.0", "r-tidyverse 2.0.0", "r-dbplyr 2.5.0", "r-cli 3.6.5"):
+        check(pin in flat, "README missing biomaRt stack pin: " + pin)
+    check({"bioconductor-biomart", "r-tidyverse", "r-dbplyr", "r-cli"}
+          <= set(meta.get("tools", [])),
+          "metadata tools missing part of the biomaRt stack")
+
+    # Offline wording: no reference/biomaRt network, but first-run conda env
+    # creation still applies; name which overrides skip which network call.
+    check("(no network" not in readme.lower(),
+          "README still calls the tiny workflow 'no network'")
+    check("no Ensembl or biomaRt requests" in flat,
+          "README tiny workflow must say no Ensembl/biomaRt requests")
+    check("The first run still creates the content-addressed conda environments, "
+          "so air-gapped hosts must pre-stage them first" in flat,
+          "README must state first-run conda env creation / pre-stage for air-gapped hosts")
+    check("Set both genome_fasta and annotation_gtf to local files to skip the Ensembl downloads"
+          in flat,
+          "README must state both genome_fasta and annotation_gtf skip Ensembl")
+    check("conda environments must already be pre-staged on air-gapped hosts" in flat,
+          "README offline note must mention pre-staged conda envs")
+
+    # units_file drives count_matrix only; per-unit metadata is metadata_file.
+    check("unit sheet used by count-matrix and the per-unit rules" not in flat,
+          "README still claims units_file drives the per-unit rules")
+    check("the unit sheet read by `count_matrix`" in flat,
+          "README must say units_file is read by count_matrix")
+    check("values are read only from this sheet" in flat,
+          "README must state per-unit fastp/SRA metadata come only from metadata_file")
+    check("units_file only feeds count_matrix" in flat,
+          "README recipe must note units_file only feeds count_matrix")
+
+    # RSeQC rule count wording/label (the suite executes all eight rules).
+    check(re.search(r"all eight\s+RSeQC tools", readme) is not None,
+          "README must say all eight RSeQC tools")
+    check("all seven" not in flat.lower(),
+          "README still says seven RSeQC tools")
+    qc = read_text(os.path.join(ROOT, "test", "qc_checks.py"))
+    check("RSeQC 7 rules" not in qc,
+          "qc_checks.py still labels the RSeQC suite as 7 rules")
+
+
 def assert_metadata_and_docs():
     meta = json.loads(read_text(os.path.join(ROOT, "metadata.json")))
     rules, _ = parse_source_rules()
@@ -347,6 +406,7 @@ def assert_metadata_and_docs():
     fidelity = readme[readme.index("## Fidelity"):]
     check("derived from `ref_species`" in fidelity, "fidelity table lacks ref URL derivation")
     check("scatter over `pca_variables`" in fidelity, "fidelity table lacks pca scatter")
+    validate_doc_claims(readme, meta)
 
 
 def statuses(plan, names):
@@ -679,6 +739,20 @@ def check_mutations():
     check(mut_d2 != orig, "deseq2.R mutation text did not change")
     expect_failure("multi-contrast indexing reverted", assert_deseq2_script_indexing, mut_d2)
 
+    # 10. unqualified "same tool versions" doc claim restored in README
+    readme = read_text(os.path.join(ROOT, "README.md"))
+    meta = json.loads(read_text(os.path.join(ROOT, "metadata.json")))
+    mut_readme = readme.replace(
+        "equivalent analysis steps invoked through oxo-flow; tool-version deviations "
+        "from upstream are documented in [Fidelity](#fidelity) (e.g. biomaRt 2.62.0 "
+        "vs upstream 2.68).",
+        "same tool versions and equivalent analysis steps, invoked through oxo-flow.",
+        1,
+    )
+    check(mut_readme != readme, "mutation setup failed: same-tool-versions claim")
+    expect_failure("README same-tool-versions claim restored",
+                   validate_doc_claims, mut_readme, meta)
+
 
 def main():
     env_snapshot = {}
@@ -700,7 +774,7 @@ def main():
             ("metadata/README claims match reality", assert_metadata_and_docs),
             ("dry-run gate matrix + config overrides", check_gate_matrix),
             ("metadata-driven get_sra/fastp workflow", check_metadata_workflow),
-            ("mutation self-tests (13 reverts caught)", check_mutations),
+            ("mutation self-tests (14 reverts caught)", check_mutations),
         ]
     )
 
