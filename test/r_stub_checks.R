@@ -683,6 +683,57 @@ d_custom <- run_design(c(old_min, "~ treatment_1 + treatment_2"), "custom-ok")
 check(d_custom$status == 0,
       paste("check-design.R rejected full-rank custom model:", d_custom$text))
 
+# Preflight must be as strict as deseq2-init.R for malformed list arguments:
+# a trailing comma yields an explicit empty entry (strsplit() would silently
+# drop it) and duplicate vofs are rejected, matching split_csv/anyDuplicated.
+d_trailing <- run_design(c(readme_samples, "", "treatment_1,treatment_2,",
+                           "untreated,untreated", "jointly_handled"),
+                         "trailing-comma")
+check(d_trailing$status != 0,
+      "check-design.R accepted a trailing comma in diffexp_variables (desync with deseq2-init.R)")
+check(grepl("contains an empty entry", d_trailing$text, fixed = TRUE),
+      paste("trailing-comma rejection message unexpected:", d_trailing$text))
+d_trailing_batch <- run_design(c(readme_samples, "", "treatment_1,treatment_2",
+                                 "untreated,untreated", "jointly_handled,"),
+                               "trailing-comma-batch")
+check(d_trailing_batch$status != 0,
+      "check-design.R accepted a trailing comma in diffexp_batch_effects")
+d_dup_vof <- run_design(c(readme_samples, "", "treatment_1,treatment_1",
+                          "untreated,untreated", ""),
+                        "duplicate-vofs")
+check(d_dup_vof$status != 0,
+      "check-design.R accepted duplicate diffexp_variables (desync with deseq2-init.R)")
+check(grepl("contains duplicate entries", d_dup_vof$text, fixed = TRUE),
+      paste("duplicate-vofs rejection message unexpected:", d_dup_vof$text))
+
+# Rank-revealing diagnostics: the non-identically-collinear counterexample
+# (2 replicates per combination, jointly_handled=2 only in untreated/
+# untreated -> jointly_handled2 = 1 - treatment_1 - treatment_2 + interaction)
+# exits 1 and names the dependent model column even though no two columns
+# are identical.
+nonident_collinear <- file.path(work, "nonident-collinear-samples.tsv")
+writeLines(c("sample_name\ttreatment_1\ttreatment_2\tjointly_handled",
+             "S1\tuntreated\tuntreated\t2",
+             "S2\tuntreated\tuntreated\t2",
+             "S3\tuntreated\ttreated\t1",
+             "S4\tuntreated\ttreated\t1",
+             "S5\ttreated\tuntreated\t1",
+             "S6\ttreated\tuntreated\t1",
+             "S7\ttreated\ttreated\t1",
+             "S8\ttreated\ttreated\t1"), nonident_collinear)
+d_nonident <- run_design(c(nonident_collinear), "nonident-collinear")
+check(d_nonident$status != 0,
+      "check-design.R accepted the non-identically-collinear sheet")
+check(grepl("full rank: NO", d_nonident$text, fixed = TRUE) &&
+        grepl("samples: 8 model columns: 5 rank: 4", d_nonident$text, fixed = TRUE),
+      paste("non-identical collinear verdict/counters unexpected:", d_nonident$text))
+check(!grepl("identical/collinear columns:", d_nonident$text, fixed = TRUE) ||
+        !grepl("==", d_nonident$text, fixed = TRUE),
+      "non-identical collinear sheet unexpectedly reported identical column pairs")
+check(grepl("linearly dependent columns (dropped by the rank-revealing pivot): treatment_1treated:treatment_2treated",
+            d_nonident$text, fixed = TRUE),
+      paste("rank-revealing diagnostic did not name the dependent column:", d_nonident$text))
+
 cat("==> deseq2.R contrasts (default / alt / multi-contrast / string-form)\n")
 r_def <- run_contrast(d_def$rds, "treatment_1", "c-def")
 check(r_def$status == 0, paste("default contrast failed:", log_text(r_def)))
