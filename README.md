@@ -224,11 +224,16 @@ H-lane1	H	lane1	raw/H-lane1_R1.fastq.gz	raw/H-lane1_R2.fastq.gz				reverse
   with a custom formula:
   `Rscript scripts/check-design.R /data/project/samples.tsv '~ treatment_1 + treatment_2'`.
   It prints the design, sample/column counts and rank, and exits non-zero
-  when the matrix is rank-deficient (naming zero or identical/collinear
-  columns, e.g. `jointly_handled2 == treatment_1treated`) with guidance to
-  fix the sheet or supply a full-rank `diffexp_model`. Optional trailing
-  arguments are `vofs`, `base_levels` and `batch_effects` (matching the
-  `[config]` list keys).
+  when the matrix is rank-deficient (naming zero columns, identical column
+  pairs such as `jointly_handled2 == treatment_1treated`, and the
+  rank-revealing pivot's linearly dependent columns for collinear columns
+  that are not identical to any single column) with guidance to fix the
+  sheet or supply a full-rank `diffexp_model`. List arguments are validated
+  exactly like `deseq2-init.R` (trailing commas yield an explicit empty
+  entry and duplicate `vofs` entries are rejected, so a design the workflow
+  rejects can never pass this preflight). Optional trailing arguments are
+  `vofs`, `base_levels` and `batch_effects` (matching the `[config]` list
+  keys).
 - The `fq1`/`fq2` columns are upstream bookkeeping; reads are actually
   resolved from `raw_dir` + `unit_key`. Point `raw_dir` at your FASTQ
   directory and keep each `unit_key` matching the filename prefix.

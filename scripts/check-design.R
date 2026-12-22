@@ -16,8 +16,9 @@
 # deseq2-init.R, builds model.matrix(), and exits 0 only when the matrix has
 # full column rank (rank == ncol, with nrow >= ncol) and no all-zero column.
 # On failure it prints diagnostics (sample/column/rank counts, zero columns,
-# identical/collinear columns) and guidance, then exits 1. It is a manual
-# preflight helper; the workflow itself does not invoke it.
+# identical/collinear columns, rank-revealing dependent columns) and
+# guidance, then exits 1. It is a manual preflight helper; the workflow
+# itself does not invoke it.
 args <- commandArgs(trailingOnly = TRUE)
 if (length(args) < 1 || length(args) > 5) {
   stop("Usage: check-design.R <samples.tsv> [model] [vofs] [base_levels] [batch_effects]")
@@ -28,13 +29,27 @@ vofs_arg <- if (length(args) >= 3) args[[3]] else "treatment_1,treatment_2"
 base_levels_arg <- if (length(args) >= 4) args[[4]] else "untreated,untreated"
 batch_effects_arg <- if (length(args) >= 5) args[[5]] else "jointly_handled"
 
+split_preserving_empty <- function(value, sep) {
+  # strsplit() drops a trailing empty field; append a sentinel first so a
+  # trailing separator (e.g. "a,b,") yields an explicit empty entry. Kept in
+  # sync with scripts/deseq2-init.R / scripts/deseq2.R so CSV list semantics
+  # are identical between the preflight and the workflow (a design the
+  # workflow rejects closed must never pass this preflight).
+  marker <- "__OXO_SPLIT_SENTINEL__"
+  while (grepl(marker, value, fixed = TRUE)) marker <- paste0(marker, "_")
+  parts <- strsplit(paste0(value, marker), sep, fixed = TRUE)[[1]]
+  n <- length(parts)
+  parts[n] <- substr(parts[n], 1, nchar(parts[n]) - nchar(marker))
+  parts
+}
+
 split_list <- function(value, label, allow_empty = FALSE) {
   value <- trimws(value)
   if (!nzchar(value)) {
     if (allow_empty) return(character(0))
     stop(label, " must not be empty")
   }
-  parts <- trimws(strsplit(value, ",", fixed = TRUE)[[1]])
+  parts <- trimws(split_preserving_empty(value, ","))
   if (any(!nzchar(parts))) {
     stop(label, " contains an empty entry: '", value, "'")
   }
@@ -75,6 +90,9 @@ if (length(vofs) == 0) {
 if (length(base_levels) != length(vofs)) {
   stop("diffexp_base_levels has ", length(base_levels),
        " entries but diffexp_variables has ", length(vofs), " entries")
+}
+if (anyDuplicated(vofs) > 0) {
+  stop("diffexp_variables contains duplicate entries: ", vofs_arg)
 }
 required_cols <- unique(c(vofs, batch_effects))
 for (col in required_cols) {
@@ -135,7 +153,8 @@ for (v in formula_vars) {
 }
 
 X <- model.matrix(design_formula, data = col_data)
-rank <- qr(X)$rank
+q <- qr(X)
+rank <- q$rank
 zero_cols <- colnames(X)[colSums(abs(X)) == 0]
 identical_pairs <- character(0)
 if (ncol(X) > 1) {
@@ -150,6 +169,14 @@ if (ncol(X) > 1) {
     }
   }
 }
+# Rank-revealing diagnostics: QR column pivoting names the model columns the
+# pivot drops as linearly dependent on earlier ones (catches collinear
+# columns that are not byte-identical, e.g. a batch factor duplicated by an
+# interaction term).
+dependent_cols <- character(0)
+if (rank < ncol(X)) {
+  dependent_cols <- colnames(X)[sort(q$pivot[(rank + 1):ncol(X)])]
+}
 
 cat("design:", design_model, "\n")
 cat("samples:", nrow(X), "model columns:", ncol(X), "rank:", rank, "\n")
@@ -161,6 +188,10 @@ if (nrow(X) < ncol(X) || rank < ncol(X) || length(zero_cols) > 0) {
   if (length(identical_pairs) > 0) {
     cat("identical/collinear columns:",
         paste(identical_pairs, collapse = "; "), "\n")
+  }
+  if (length(dependent_cols) > 0) {
+    cat("linearly dependent columns (dropped by the rank-revealing pivot):",
+        paste(dependent_cols, collapse = ", "), "\n")
   }
   cat("reason: the model matrix is rank-deficient; DESeq2 checkFullRank() ",
       "would reject this design.\n", sep = "")
