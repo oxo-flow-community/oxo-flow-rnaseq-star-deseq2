@@ -367,6 +367,46 @@ def validate_doc_claims(readme, meta):
     check("units_file only feeds count_matrix" in flat,
           "README recipe must note units_file only feeds count_matrix")
 
+    # Default-design guidance: replication alone is insufficient; the batch
+    # effect must not be confounded with treatment, and a preflight exists.
+    check("Replication alone is not sufficient" in flat,
+          "README must state replication alone does not guarantee full rank")
+    check("not collinear (confounded) with the treatment terms" in flat,
+          "README must state the unconfounded batch/effect requirement")
+    check("jointly_handled2 == treatment_1treated" in flat and "rank 4" in flat,
+          "README missing the confounded-batch 8-sample counterexample")
+    check("Rscript scripts/check-design.R" in flat,
+          "README must document the scripts/check-design.R preflight")
+    check("so the interaction column is not all zero and the model matrix is full rank"
+          not in flat,
+          "README still claims replication alone makes the model matrix full rank")
+    check("either include every combination with replicates or set" not in flat,
+          "README still states the false replication-sufficiency rule")
+
+    # Strandedness source: [config] units_file feeds count_matrix; metadata_file
+    # supplies only fastp_adapters/fastp_extra/sra.
+    check("count_matrix` reads it (with `sample_name`/`unit_name`) from `[config] units_file`"
+          in flat,
+          "README must say count_matrix reads strandedness from units_file")
+    check("not from `[workflow] metadata_file`" in flat,
+          "README must say strandedness is not read from metadata_file")
+    meta_row = next((ln for ln in readme.splitlines() if ln.startswith("| `metadata_file`")), "")
+    units_row = next((ln for ln in readme.splitlines() if ln.startswith("| `units_file`")), "")
+    check(meta_row and "strandedness" not in meta_row,
+          "README metadata_file row must not claim strandedness")
+    check("fastp_adapters" in meta_row and "sra" in meta_row,
+          "README metadata_file row should list fastp/SRA metadata")
+    check(units_row and "strandedness" in units_row,
+          "README units_file row must mention strandedness")
+    check("the count-matrix sample/unit/strandedness mapping comes from [config] units_file"
+          in meta_desc,
+          "metadata description must attribute strandedness mapping to [config] units_file")
+    check("Per-unit fastp overrides and SRA accessions come from the metadata sheet"
+          in meta_desc,
+          "metadata description must scope metadata_file to fastp/SRA metadata")
+    check("SRA accessions, strandedness) comes from the metadata sheet" not in meta_desc,
+          "metadata description still attributes strandedness to metadata_file")
+
     # RSeQC rule count wording/label (the suite executes all eight rules).
     check(re.search(r"all eight\s+RSeQC tools", readme) is not None,
           "README must say all eight RSeQC tools")
@@ -406,6 +446,15 @@ def assert_metadata_and_docs():
     fidelity = readme[readme.index("## Fidelity"):]
     check("derived from `ref_species`" in fidelity, "fidelity table lacks ref URL derivation")
     check("scatter over `pca_variables`" in fidelity, "fidelity table lacks pca scatter")
+    # Wiring guards for the metadata/strandedness attribution.
+    main_text = read_text(os.path.join(ROOT, "main.oxoflow"))
+    used_meta = set(re.findall(r"\{meta\.([A-Za-z0-9_]+)\}", main_text))
+    check(used_meta == {"sra", "fastp_adapters", "fastp_extra"},
+          "unexpected {meta.*} bindings consumed by workflow: " + str(sorted(used_meta)))
+    check("{meta.strandedness}" not in main_text,
+          "main.oxoflow must not consume {meta.strandedness}")
+    check("{config.units_file}" in rules["count_matrix"]["block"],
+          "count_matrix rule must pass {config.units_file} (strandedness source)")
     validate_doc_claims(readme, meta)
 
 
@@ -753,6 +802,23 @@ def check_mutations():
     expect_failure("README same-tool-versions claim restored",
                    validate_doc_claims, mut_readme, meta)
 
+    # 11. strandedness misattributed to metadata_file in metadata.json
+    mut_meta = json.loads(json.dumps(meta))
+    old_attr = (
+        "Per-unit fastp overrides and SRA accessions come from the metadata sheet "
+        "([workflow] metadata_file, default config/units.tsv); the count-matrix "
+        "sample/unit/strandedness mapping comes from [config] units_file "
+        "(default config/units.tsv);"
+    )
+    wrong_attr = (
+        "Per-unit metadata (fastp overrides, SRA accessions, strandedness) comes "
+        "from the metadata sheet ([workflow] metadata_file, default config/units.tsv);"
+    )
+    check(old_attr in mut_meta["description"], "mutation setup failed: metadata attribution phrase")
+    mut_meta["description"] = mut_meta["description"].replace(old_attr, wrong_attr, 1)
+    expect_failure("metadata strandedness attributed to metadata_file",
+                   validate_doc_claims, readme, mut_meta)
+
 
 def main():
     env_snapshot = {}
@@ -774,7 +840,7 @@ def main():
             ("metadata/README claims match reality", assert_metadata_and_docs),
             ("dry-run gate matrix + config overrides", check_gate_matrix),
             ("metadata-driven get_sra/fastp workflow", check_metadata_workflow),
-            ("mutation self-tests (14 reverts caught)", check_mutations),
+            ("mutation self-tests (15 reverts caught)", check_mutations),
         ]
     )
 

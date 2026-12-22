@@ -468,7 +468,7 @@ model_full_rank_check <- function(samples_file, model) {
   if ("jointly_handled" %in% names(d)) d$jointly_handled <- factor(d$jointly_handled)
   X <- model.matrix(as.formula(model), data = d)
   list(rows = nrow(X), cols = ncol(X), rank = qr(X)$rank,
-       zero = colnames(X)[colSums(abs(X)) == 0], data = d)
+       zero = colnames(X)[colSums(abs(X)) == 0], X = X, data = d)
 }
 
 write_units_counts <- function(units_df, out_file) {
@@ -483,6 +483,21 @@ write_units_counts <- function(units_df, out_file) {
       if (s %in% c("C", "D", "E", "H")) val <- val + 7L
       if (grepl("-lane2$", units_df$unit_key[[u]])) val <- val + 5L
       mat[i, s] <- mat[i, s] + val
+    }
+  }
+  write.table(data.frame(gene = genes, mat, check.names = FALSE), out_file,
+              sep = "\t", quote = FALSE, row.names = FALSE)
+  out_file
+}
+
+write_counts_for_samples <- function(sample_names, out_file) {
+  sample_names <- as.character(sample_names)
+  genes <- sprintf("g%02d", 1:12)
+  mat <- matrix(0L, nrow = length(genes), ncol = length(sample_names),
+                dimnames = list(genes, sample_names))
+  for (j in seq_along(sample_names)) {
+    for (i in seq_along(genes)) {
+      mat[i, j] <- as.integer(20L + i * 3L + j)
     }
   }
   write.table(data.frame(gene = genes, mat, check.names = FALSE), out_file,
@@ -602,6 +617,71 @@ check(!file.exists(d_cohort3$rds) && !file.exists(d_cohort3$norm),
       "deseq2-init left outputs after cohort coverage failure")
 check(grepl("missing in count matrix: [C, D, E, F, G, H]", log_text(d_cohort3), fixed = TRUE),
       paste("former 3-unit cohort coverage error unexpected:", log_text(d_cohort3)))
+
+# Confounded-batch counterexample: 8 samples (two per treatment_1 x
+# treatment_2 combination) are still rank deficient when jointly_handled is
+# confounded with treatment_1 (no all-zero column, but duplicate columns).
+confounded <- file.path(work, "confounded-samples.tsv")
+writeLines(c("sample_name\ttreatment_1\ttreatment_2\tjointly_handled",
+             "S1\tuntreated\tuntreated\t1",
+             "S2\tuntreated\tuntreated\t1",
+             "S3\tuntreated\ttreated\t1",
+             "S4\tuntreated\ttreated\t1",
+             "S5\ttreated\tuntreated\t2",
+             "S6\ttreated\tuntreated\t2",
+             "S7\ttreated\ttreated\t2",
+             "S8\ttreated\ttreated\t2"), confounded)
+conf_mm <- model_full_rank_check(confounded, default_model)
+check(conf_mm$rows == 8 && conf_mm$cols == 5 && conf_mm$rank == 4,
+      paste0("confounded-batch counterexample should be 8 samples / 5 columns / rank 4, got ",
+             conf_mm$rows, "/", conf_mm$cols, "/", conf_mm$rank))
+check(length(conf_mm$zero) == 0,
+      "confounded-batch counterexample should have no all-zero columns")
+check(identical(as.numeric(conf_mm$X[, "jointly_handled2"]),
+                as.numeric(conf_mm$X[, "treatment_1treated"])),
+      "confounded counterexample should make jointly_handled2 == treatment_1treated")
+combos_conf <- table(conf_mm$data$treatment_1, conf_mm$data$treatment_2)
+check(nrow(combos_conf) == 2 && ncol(combos_conf) == 2 && all(combos_conf >= 2),
+      "confounded counterexample should still replicate all four treatment combinations")
+
+# Actual deseq2-init.R rejects the confounded sheet via stub checkFullRank.
+conf_counts <- write_counts_for_samples(conf_mm$data$sample_name,
+                                        file.path(work, "confounded-counts.tsv"))
+d_conf <- run_init("", confounded, "readme-confounded", counts = conf_counts)
+check(d_conf$status != 0,
+      "deseq2-init accepted the replicated but confounded 8-sample sheet")
+check(!file.exists(d_conf$rds) && !file.exists(d_conf$norm),
+      "deseq2-init left outputs after confounded-batch rejection")
+check(grepl("not full rank", log_text(d_conf), fixed = TRUE),
+      paste("confounded sheet did not fail with a full-rank error:", log_text(d_conf)))
+check(grepl("rank 4 < 5", log_text(d_conf), fixed = TRUE),
+      paste("confounded sheet full-rank error did not report rank 4 < 5:", log_text(d_conf)))
+
+cat("==> design preflight script (scripts/check-design.R)\n")
+run_design <- function(args, tag) {
+  res <- run_r(file.path(root, "scripts", "check-design.R"), args,
+               trace = file.path(work, paste0("design-", tag, ".trace")))
+  res$text <- paste(res$output, collapse = "\n")
+  res
+}
+d_ok <- run_design(c(readme_samples), "readme")
+check(d_ok$status == 0, paste("check-design.R rejected README sheet:", d_ok$text))
+check(grepl("samples: 8 model columns: 5 rank: 5", d_ok$text, fixed = TRUE) &&
+        grepl("full rank: yes", d_ok$text, fixed = TRUE),
+      paste("check-design.R README output unexpected:", d_ok$text))
+d_conf_script <- run_design(c(confounded), "confounded")
+check(d_conf_script$status != 0, "check-design.R accepted the confounded batch sheet")
+check(grepl("full rank: NO", d_conf_script$text, fixed = TRUE) &&
+        grepl("samples: 8 model columns: 5 rank: 4", d_conf_script$text, fixed = TRUE) &&
+        grepl("jointly_handled2 == treatment_1treated", d_conf_script$text, fixed = TRUE),
+      paste("check-design.R confounded diagnostics unexpected:", d_conf_script$text))
+d_old_script <- run_design(c(old_min), "old-min")
+check(d_old_script$status != 0, "check-design.R accepted the old A-D sheet")
+check(grepl("treatment_1treated:treatment_2treated", d_old_script$text, fixed = TRUE),
+      paste("check-design.R old A-D diagnostics unexpected:", d_old_script$text))
+d_custom <- run_design(c(old_min, "~ treatment_1 + treatment_2"), "custom-ok")
+check(d_custom$status == 0,
+      paste("check-design.R rejected full-rank custom model:", d_custom$text))
 
 cat("==> deseq2.R contrasts (default / alt / multi-contrast / string-form)\n")
 r_def <- run_contrast(d_def$rds, "treatment_1", "c-def")

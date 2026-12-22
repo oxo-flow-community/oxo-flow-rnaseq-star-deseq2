@@ -192,23 +192,51 @@ H-lane1	H	lane1	raw/H-lane1_R1.fastq.gz	raw/H-lane1_R2.fastq.gz				reverse
   the same biological sample share a `sample_name`; the count matrix sums
   their technical replicates.
 - The default design is `~jointly_handled + treatment_1 * treatment_2`
-  (empty `diffexp_model`). It requires every `treatment_1` × `treatment_2`
-  combination to be present with replication (at least two samples per
-  combination; the shipped sheet has two for each of the four combinations)
-  so the interaction column is not all zero and the model matrix is full
-  rank: DESeq2's `checkFullRank()` rejects rank-deficient designs. For
-  example, the four-sample A–D sheet (untreated/untreated,
-  untreated/treated, treated/untreated ×2) has no treated/treated sample,
-  so `treatment_1treated:treatment_2treated` is all zero (4 samples, 5
-  model columns, rank 4) and the run fails at `deseq2_init`. If you use a
-  different sheet, either include every combination with replicates or set
+  (empty `diffexp_model`). DESeq2's `checkFullRank()` rejects any design
+  whose model matrix is rank-deficient. For the default design the matrix
+  must have full rank (rank 5 for the five columns: intercept,
+  `jointly_handled`, `treatment_1`, `treatment_2` and the interaction),
+  which requires **both**:
+  1. every `treatment_1` × `treatment_2` combination present with
+     replication (at least two samples per combination; the shipped sheet
+     has two for each of the four combinations), so no main-effect or
+     interaction column is all zero; and
+  2. `jointly_handled` not collinear (confounded) with the treatment
+     terms — it must vary independently enough that its indicator column is
+     not a copy of a treatment-column combination. In the shipped sheet
+     batch 1 occurs in both untreated and treated samples, so
+     `jointly_handled2` is not identical to `treatment_1treated` and the
+     matrix has rank 5.
+  Replication alone is not sufficient: an 8-sample sheet with two samples
+  per treatment combination but `jointly_handled = 1` for all untreated
+  samples and `2` for all treated samples has no zero columns yet gives
+  `jointly_handled2 == treatment_1treated` (8 samples, 5 model columns,
+  rank 4), so `deseq2_init` fails at `checkFullRank()`. Likewise the
+  four-sample A–D sheet (untreated/untreated, untreated/treated,
+  treated/untreated ×2) has no treated/treated sample, leaving
+  `treatment_1treated:treatment_2treated` all zero (4 samples, 5 model
+  columns, rank 4). If you use a different sheet, keep all four
+  combinations replicated and `jointly_handled` unconfounded, or set
   `diffexp_model` to a formula that is full rank for your samples.
+- Preflight the default design matrix for your sample sheet before a full
+  run with the base-R helper (same formula construction and releveling as
+  `deseq2-init.R`): `Rscript scripts/check-design.R config/samples.tsv`, or
+  with a custom formula:
+  `Rscript scripts/check-design.R /data/project/samples.tsv '~ treatment_1 + treatment_2'`.
+  It prints the design, sample/column counts and rank, and exits non-zero
+  when the matrix is rank-deficient (naming zero or identical/collinear
+  columns, e.g. `jointly_handled2 == treatment_1treated`) with guidance to
+  fix the sheet or supply a full-rank `diffexp_model`. Optional trailing
+  arguments are `vofs`, `base_levels` and `batch_effects` (matching the
+  `[config]` list keys).
 - The `fq1`/`fq2` columns are upstream bookkeeping; reads are actually
   resolved from `raw_dir` + `unit_key`. Point `raw_dir` at your FASTQ
   directory and keep each `unit_key` matching the filename prefix.
-- `strandedness` accepts `yes` (forward), `reverse` or `none` (unstranded).
-  Leave per-unit `fastp_adapters` / `fastp_extra` empty to use the global
-  defaults; `sra` is only used by the `sra_accessions` branch.
+- `strandedness` accepts `yes` (forward), `reverse` or `none` (unstranded);
+  `count_matrix` reads it (with `sample_name`/`unit_name`) from `[config]
+  units_file`, not from `[workflow] metadata_file`. Leave per-unit
+  `fastp_adapters` / `fastp_extra` empty to use the global defaults; `sra`
+  is only used by the `sra_accessions` branch.
 
 **Four places to keep in sync when changing the cohort:**
 
@@ -452,8 +480,10 @@ validation and stale-output cleanup, config wiring and the gate matrix via
 dry-run overrides (including `profiles/tiny.toml` with local fixture paths and
 `--genomeSAindexNbases 8`), README example checks (the documented sheets,
 `cohort.tsv` and quickstart commands run through the engine dry-run and the
-actual Python/R scripts, including a full-rank default-design model-matrix
-guard), environment exact-pin/container checks, and real
+actual Python/R scripts, including full-rank model-matrix guards for the
+shipped, confounded-batch and old A-D sheets and tests for the
+`scripts/check-design.R` preflight), environment exact-pin/container
+checks, and real
 numeric/fixture checks for `scripts/count-matrix.py`, `scripts/gtf2bed.py`
 and the R scripts with base-R stubs. When a real `STAR` binary
 (`STAR=/path/to/STAR` or on `PATH`) or real `DESeq2`/`ashr` packages are
