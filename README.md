@@ -200,7 +200,7 @@ oxo-flow dry-run main.oxoflow \
     genome_fasta=/data/ref/genome.fa \
     annotation_gtf=/data/ref/genes.gtf \
     gene_symbol_map=/data/ref/gene_symbol_map.tsv
-# replace dry-run with run (add -j 8 to match the default concurrency)
+# replace dry-run with run (put -j 8 before the --samples flag/overrides)
 ```
 
 For a permanent setup, also edit `[workflow] metadata_file` and
