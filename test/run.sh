@@ -7,7 +7,8 @@
 # checks; R script stub checks run with base R only, while real DESeq2/ashr
 # numeric checks run only when those packages are available (otherwise
 # SKIP). Set STAR=/path/to/STAR to run the optional real tiny-profile STAR
-# index check; it SKIPs when STAR is absent (e.g. on CI).
+# index check; it SKIPs when STAR is absent. CI installs all four R packages
+# and STAR so neither block skips.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OXO=${OXO:-oxo-flow}

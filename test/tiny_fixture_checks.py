@@ -14,8 +14,8 @@ Checks:
   tiny overrides disappear under the default "fill" mode;
 - when a real STAR binary is available (PATH or $STAR), execute the
   tiny-profile get_genome/get_annotation/star_index commands and assert
-  the generated index files and `genomeSAindexNbases 8`. CI has no STAR
-  binary, so that block prints SKIP there.
+  the generated index files and `genomeSAindexNbases 8`. CI installs STAR
+  (apt rna-star), so that block executes on CI.
 """
 import json
 import math

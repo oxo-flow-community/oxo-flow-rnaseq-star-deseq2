@@ -7,7 +7,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -20,10 +20,42 @@ jobs:
           sudo mv oxo-flow /usr/local/bin/
           oxo-flow --version
 
-      - name: Install R for script-level tests
+      - name: Install R packages (DESeq2, stringr, cli) and STAR from apt
+        # Ubuntu 26.04 (ubuntu-latest) universe provides r-bioc-deseq2 1.46.0
+        # (= envs/deseq2.yaml bioconductor-deseq2 pin), r-cran-stringr, r-cran-cli
+        # and rna-star 2.7.11b (= envs/star.yaml star pin; installs /usr/bin/STAR).
+        # ashr's deps are preinstalled from apt so only ashr + two tiny R-only
+        # packages compile from source below (needs r-base-dev headers and
+        # build-essential/make, which r-base-core alone does not install).
         run: |
           sudo env DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends r-base-core
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            r-base-core r-bioc-deseq2 r-cran-stringr r-cran-cli rna-star \
+            r-cran-matrix r-cran-rcpp r-cran-rcpparmadillo r-cran-truncnorm \
+            r-cran-mixsqp r-cran-squarem r-cran-irlba r-base-dev build-essential
+          command -v STAR
+          STAR --version
+
+      - name: Install ashr from pinned CRAN snapshot (not packaged in Ubuntu) and verify all numeric-test packages
+        # Ubuntu 26.04 has no r-cran-ashr package (verified via Launchpad and
+        # packages.ubuntu.com). envs/deseq2.yaml pins r-ashr = 2.2_63, so install
+        # ashr 2.2-63 from a dated CRAN snapshot, with its remaining R-only deps
+        # etrunct 0.1 and invgamma 1.2 from the same snapshot, and assert the
+        # exact version. Then load every package the numeric checks require.
+        run: |
+          sudo Rscript -e '
+            lib <- "/usr/local/lib/R/site-library"
+            dir.create(lib, showWarnings = FALSE, recursive = TRUE)
+            .libPaths(c(lib, .libPaths()))
+            snapshot <- "https://packagemanager.posit.co/cran/2025-12-01"
+            install.packages(c("etrunct", "invgamma"), lib = lib, repos = snapshot, Ncpus = 2L)
+            install.packages(paste0(snapshot, "/src/contrib/ashr_2.2-63.tar.gz"),
+                             lib = lib, repos = NULL, type = "source", Ncpus = 2L)
+            # install.packages() only warns on failure; assert it really installed.
+            stopifnot(as.character(packageVersion("ashr")) == "2.2.63")
+          '
+          # R's packageVersion renders 2.2-63 as 2.2.63.
+          Rscript -e 'stopifnot(as.character(packageVersion("ashr")) == "2.2.63"); pkgs <- c("DESeq2", "ashr", "stringr", "cli"); for (p in pkgs) library(p, character.only = TRUE); cat("R numeric packages OK:", paste(sapply(pkgs, function(p) as.character(packageVersion(p))), collapse = ", "), "\n")'
 
       - name: Install Python test dependencies (pinned)
         run: |
